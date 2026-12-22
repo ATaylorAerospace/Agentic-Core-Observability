@@ -14,12 +14,6 @@ from src.agents.supervisor import (
     _check_hallucination_loop,
     _is_low_confidence,
 )
-from src.agents.tools import (
-    analysis_tool,
-    memory_recall_tool,
-    memory_store_tool,
-    research_tool,
-)
 
 
 class TestHallucinationLoopDetection:
@@ -106,50 +100,136 @@ class TestHallucinationLoopDetection:
         assert _is_low_confidence(0.95) is False
 
 
-class TestSupervisorAndTools:
-    """Tests for SupervisorAgent helpers and custom tools."""
+class TestSupervisorBasics:
+    """Tests for SupervisorAgent session handling."""
 
-    def test_recall_preferences_ignores_empty_results_dict(self):
-        """Empty recall results should return an empty string instead of dict repr."""
-        agent = SupervisorAgent()
-        assert agent.session_id == agent._session_id
-        assert agent._recall_preferences("user-123") == ""
-        assert agent._enrich_input("hello", "") == "hello"
-        agent._trace.append({"action": "test"})
+    def test_session_and_trace_reset(self):
+        """Session IDs are stable and reset_trace empties the trace."""
+        agent = SupervisorAgent(user_id="u1", session_id="s1")
+        assert agent.session_id == "s1"
+        assert agent.user_id == "u1"
+        agent._record("test", "x")
         agent.reset_trace()
         assert agent.get_trace() == []
 
-    def test_recall_preferences_formats_non_empty_results(self, monkeypatch):
-        """Populated recall results are formatted into the preference string."""
-        import src.agents.supervisor as sup_mod
-
-        monkeypatch.setattr(
-            sup_mod,
-            "memory_recall_tool",
-            lambda query, namespace: {"results": ["concise", "markdown"]},
-        )
+    def test_specialists_use_agentcore_tools(self):
+        """Researcher gets Web Search + HTTP; Analyst gets the Code Interpreter."""
         agent = SupervisorAgent()
-        prefs = agent._recall_preferences("user-123")
-        assert prefs == "concise, markdown"
-        enriched = agent._enrich_input("analyze this", prefs)
-        assert "[User Preferences from Memory]: concise, markdown" in enriched
+        assert set(agent.researcher.tool_names) == {"web_search", "http_request"}
+        assert set(agent.analyst.tool_names) == {"run_code"}
 
-    def test_tools_input_normalization_and_validation(self):
-        """Custom tools normalize inputs and handle malformed metadata safely."""
-        res = research_tool(query="photonics", sources=" web , arxiv , ")
-        assert res["sources_consulted"] == ["web", "arxiv"]
 
-        ana_upper = analysis_tool(data="1,2,3", analysis_type=" TREND ")
-        assert ana_upper["analysis_type"] == "trend"
+class TestLoopSignaturesAndDelegation:
+    """Tests for the loop fixes and the Supervisor -> sub-agent delegation path."""
 
-        ana_invalid = analysis_tool(data="1,2,3", analysis_type="invalid_mode")
-        assert ana_invalid["analysis_type"] == "summary"
+    def test_different_inputs_with_same_action_are_not_a_loop(self):
+        """Five different user requests in a row must not be flagged as a loop."""
+        trace = [
+            {"action": "supervisor_response", "input_preview": f"question {i}"}
+            for i in range(MAX_ROUTING_ITERATIONS)
+        ]
+        assert _check_hallucination_loop(trace) is False
 
-        store_non_dict = memory_store_tool(content="pref", metadata="[1, 2, 3]")
-        assert store_non_dict["metadata"] == {}
+    def test_works_on_a_deque(self):
+        """The trace is a bounded deque; detection must accept it."""
+        from collections import deque
 
-        store_bad_json = memory_store_tool(content="pref", metadata="{not-json")
-        assert store_bad_json["metadata"] == {}
+        trace = deque([{"action": "a", "input_preview": "x"}] * MAX_ROUTING_ITERATIONS)
+        assert _check_hallucination_loop(trace) is True
 
-        recall = memory_recall_tool(query="pref", max_results=0)
-        assert recall["max_results"] == 5
+    def test_trace_is_bounded(self):
+        """The trace keeps only the newest MAX_TRACE_ENTRIES entries."""
+        from src.agents.supervisor import MAX_TRACE_ENTRIES
+
+        agent = SupervisorAgent()
+        for i in range(MAX_TRACE_ENTRIES + 10):
+            agent._record("supervisor_response", f"q{i}")
+        trace = agent.get_trace()
+        assert len(trace) == MAX_TRACE_ENTRIES
+        assert trace[-1]["input_preview"] == f"q{MAX_TRACE_ENTRIES + 9}"
+
+    def test_supervisor_can_reach_sub_agents(self):
+        """The Supervisor model is given the delegation tools."""
+        agent = SupervisorAgent()
+        names = set(agent.supervisor.tool_names)
+        assert {"delegate_research", "delegate_analysis"} <= names
+
+    def test_delegation_runs_sub_agent_with_fresh_history(self):
+        """Each delegation clears the sub-agent history and records a trace entry."""
+
+        class FakeAgent:
+            def __init__(self):
+                self.messages = [{"role": "user", "content": "old"}]
+                self.calls = []
+
+            def __call__(self, query):
+                assert self.messages == []
+                self.calls.append(query)
+                return f"answer: {query}"
+
+        agent = SupervisorAgent()
+        agent.researcher = FakeAgent()
+        assert agent.delegate_research("photonics") == "answer: photonics"
+        assert agent.researcher.calls == ["photonics"]
+        assert agent.get_trace()[-1]["action"] == "delegate_research"
+
+    def test_repeated_delegation_is_blocked_before_spending_tokens(self):
+        """The Nth identical delegation is stopped without calling the sub-agent."""
+        from src.agents.supervisor import DELEGATION_BLOCKED_MESSAGE
+
+        calls = []
+        agent = SupervisorAgent()
+        agent.analyst = lambda q: calls.append(q) or "ok"
+        agent.analyst.messages = []  # type: ignore[attr-defined]
+        results = [agent.delegate_analysis("same") for _ in range(MAX_ROUTING_ITERATIONS)]
+        assert results[-1] == DELEGATION_BLOCKED_MESSAGE
+        assert len(calls) == MAX_ROUTING_ITERATIONS - 1
+        assert agent._loop_tripped is True
+
+    def test_run_reports_loop_tripped_during_turn(self, monkeypatch):
+        """A loop caught inside delegation is reported by run()."""
+        agent = SupervisorAgent()
+
+        def fake_supervisor(_prompt):
+            agent._loop_tripped = True
+            return "partial"
+
+        monkeypatch.setattr(agent, "supervisor", fake_supervisor)
+        result = agent.run("hello")
+        assert result["loop_detected"] is True
+        assert result["trace"][-1]["action"] == "supervisor_response"
+
+        # The next, ordinary turn starts clean.
+        monkeypatch.setattr(agent, "supervisor", lambda _p: "fine")
+        assert agent.run("next")["loop_detected"] is False
+
+
+class TestAppInvoke:
+    """Tests for the request entry point used by AgentCore Runtime."""
+
+    def test_invoke_rejects_empty_prompt(self):
+        from src.app import invoke
+
+        assert "error" in invoke({"prompt": "  "})
+
+    def test_invoke_isolates_users_and_reuses_sessions(self, monkeypatch):
+        """Each (user, session) gets its own Supervisor; a session's turns reuse it."""
+        import src.app as app_mod
+
+        app_mod._get_supervisor.cache_clear()
+        built = []
+
+        class FakeSupervisor:
+            def __init__(self, model_id, region, user_id, session_id):
+                built.append((user_id, session_id))
+                self.user_id = user_id
+
+            def run(self, prompt):
+                return {"response": prompt, "user": self.user_id}
+
+        monkeypatch.setattr(app_mod, "SupervisorAgent", FakeSupervisor)
+        assert app_mod.invoke({"prompt": "a", "user_id": "alice"}, session_id="s1")["user"] == "alice"
+        app_mod.invoke({"prompt": "b", "user_id": "alice"}, session_id="s1")
+        assert app_mod.invoke({"prompt": "c", "user_id": "bob"}, session_id="s1")["user"] == "bob"
+        assert built == [("alice", "s1"), ("bob", "s1")]
+        app_mod._get_supervisor.cache_clear()

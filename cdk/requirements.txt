@@ -1,0 +1,5 @@
+# Agentic Core Observability - Infrastructure Dependencies
+# Copyright (c) 2026 A Taylor. All rights reserved.
+
+aws-cdk-lib>=2.279.0   # includes the aws_bedrockagentcore constructs used here
+constructs>=10.0.0

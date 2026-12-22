@@ -11,45 +11,68 @@ from __future__ import annotations
 import datetime
 import logging
 import math
+import os
 import uuid
+from collections import deque
+from collections.abc import Sequence
+from itertools import islice
 from typing import Any
 
-from strands import Agent
+from strands import Agent, tool
 from strands.models.bedrock import BedrockModel
-from strands_tools import http_request
+from strands.vended_tools import http_request
 
-from src.agents.tools import (
-    analysis_tool,
-    memory_recall_tool,
-    memory_store_tool,
-    research_tool,
-)
+from src.agents.memory import build_memory_manager
+from src.agents.tools import CodeSandbox, aws_region, make_run_code_tool, web_search
 
 logger = logging.getLogger(__name__)
+
+# ---------------------------------------------------------------------------
+# Defaults (overridable through the environment)
+# ---------------------------------------------------------------------------
+DEFAULT_MODEL_ID = os.environ.get("BEDROCK_MODEL_ID", "us.anthropic.claude-sonnet-5-6")
+DEFAULT_REGION = aws_region()
 
 # ---------------------------------------------------------------------------
 # Hallucination-loop guard
 # ---------------------------------------------------------------------------
 MAX_ROUTING_ITERATIONS = 5
 CONFIDENCE_FLOOR = 0.85
+MAX_TRACE_ENTRIES = 1000
+PREVIEW_CHARS = 200
+
+LOOP_DETECTED_MESSAGE = (
+    "I detected a repetitive pattern in my reasoning and stopped "
+    "to avoid producing unreliable output. Please rephrase your "
+    "request or provide additional context."
+)
+DELEGATION_BLOCKED_MESSAGE = (
+    "LOOP DETECTED: this exact delegation has repeated without progress. "
+    "Do not delegate again; answer with what you have and state any uncertainty."
+)
 
 
-def _check_hallucination_loop(trace: list[dict], threshold: int = MAX_ROUTING_ITERATIONS) -> bool:
+def _check_hallucination_loop(
+    trace: Sequence[dict],
+    threshold: int = MAX_ROUTING_ITERATIONS,
+) -> bool:
     """Return True if the agent has entered a repetitive routing loop.
 
-    Detects when the same routing decision is made repeatedly without
-    meaningful progress, which is a strong signal of hallucination drift.
+    A loop is the same action with the same input repeated ``threshold``
+    times in a row. Comparing the input as well as the action means a user
+    sending several *different* requests is never mistaken for a loop.
+    Works on any reversible sequence (list or deque).
     """
     if threshold <= 0 or len(trace) < threshold:
         return False
 
-    recent_actions = [entry.get("action") for entry in trace[-threshold:]]
-    unique_actions = set(recent_actions)
-    if len(unique_actions) <= 1:
+    recent = list(islice(reversed(trace), threshold))
+    signatures = {(entry.get("action"), entry.get("input_preview")) for entry in recent}
+    if len(signatures) <= 1:
         logger.warning(
             "Hallucination loop detected: %d identical actions '%s'",
             threshold,
-            recent_actions[0],
+            recent[0].get("action"),
         )
         return True
     return False
@@ -62,47 +85,51 @@ def _is_low_confidence(confidence: float, floor: float = CONFIDENCE_FLOOR) -> bo
     return confidence < floor
 
 
+def _utc_now() -> str:
+    return datetime.datetime.now(datetime.UTC).isoformat()
+
+
 # ---------------------------------------------------------------------------
 # Researcher Agent
 # ---------------------------------------------------------------------------
 def build_researcher_agent(model: BedrockModel) -> Agent:
-    """Construct a Researcher agent with web browsing and retrieval tools."""
+    """Construct a Researcher agent backed by AgentCore Web Search."""
 
     system_prompt = (
         "You are a Senior Research Specialist. Your role is to gather, validate, "
-        "and summarize information from authoritative sources. Always cite your "
-        "sources and flag any uncertainty. Never fabricate references."
+        "and summarize information from authoritative sources. Use web_search to "
+        "find current sources and http_request to call APIs or read a specific URL. "
+        "Cite the URL of every source you rely on and flag any uncertainty. "
+        "Never fabricate references."
     )
 
-    researcher = Agent(
+    return Agent(
         model=model,
         system_prompt=system_prompt,
-        tools=[research_tool, http_request],
+        tools=[web_search, http_request],
         callback_handler=None,
     )
-    return researcher
 
 
 # ---------------------------------------------------------------------------
 # Analyst Agent
 # ---------------------------------------------------------------------------
-def build_analyst_agent(model: BedrockModel) -> Agent:
-    """Construct an Analyst agent for data processing and trend analysis."""
+def build_analyst_agent(model: BedrockModel, run_code: Any) -> Agent:
+    """Construct an Analyst agent backed by an AgentCore Code Interpreter sandbox."""
 
     system_prompt = (
         "You are a Senior Data Analyst. Your role is to interpret datasets, "
-        "identify trends, and produce concise analytical summaries. Always "
-        "ground your conclusions in the data provided. Flag low-confidence "
-        "findings explicitly."
+        "identify trends, and produce concise analytical summaries. Use run_code "
+        "for every calculation or statistic instead of estimating, and base your "
+        "conclusions on its output. Flag low-confidence findings explicitly."
     )
 
-    analyst = Agent(
+    return Agent(
         model=model,
         system_prompt=system_prompt,
-        tools=[analysis_tool],
+        tools=[run_code],
         callback_handler=None,
     )
-    return analyst
 
 
 # ---------------------------------------------------------------------------
@@ -112,36 +139,74 @@ class SupervisorAgent:
     """Strands-based orchestrator that routes tasks to sub-agents.
 
     The Supervisor inspects each incoming request, classifies the intent,
-    and delegates to the appropriate specialist agent. It maintains an
+    and delegates to the appropriate specialist agent through the
+    ``delegate_research`` / ``delegate_analysis`` tools. It maintains an
     execution trace used for hallucination-loop detection and observability.
+
+    One instance serves one user session: its conversation history, code
+    sandbox and memory scope are never shared with another user.
     """
 
     def __init__(
         self,
-        model_id: str = "us.anthropic.claude-sonnet-4-20250514",
-        region: str = "us-east-1",
+        model_id: str = DEFAULT_MODEL_ID,
+        region: str = DEFAULT_REGION,
+        user_id: str = "default",
+        session_id: str | None = None,
     ) -> None:
+        self.user_id = user_id
+        self._session_id: str = session_id or str(uuid.uuid4())
+        self._trace: deque[dict] = deque(maxlen=MAX_TRACE_ENTRIES)
+        self._loop_tripped = False
+
         self.model = BedrockModel(
             model_id=model_id,
             region_name=region,
         )
+        self.sandbox = CodeSandbox(region=region)
         self.researcher = build_researcher_agent(self.model)
-        self.analyst = build_analyst_agent(self.model)
+        self.analyst = build_analyst_agent(self.model, make_run_code_tool(self.sandbox))
+        memory_manager = build_memory_manager(user_id, self._session_id, region)
+
+        # Delegation tools let the Supervisor model actually hand work to the
+        # specialist agents (previously the sub-agents were never reachable).
+        @tool
+        def delegate_research(query: str) -> str:
+            """Hand a RESEARCH request to the specialist Researcher agent.
+
+            Args:
+                query: The complete, self-contained research question.
+
+            Returns:
+                The Researcher agent's sourced findings.
+            """
+            return self.delegate_research(query)
+
+        @tool
+        def delegate_analysis(query: str) -> str:
+            """Hand an ANALYSIS request to the specialist Analyst agent.
+
+            Args:
+                query: The complete analysis task, including the data to analyse.
+
+            Returns:
+                The Analyst agent's findings.
+            """
+            return self.delegate_analysis(query)
+
+        agent_kwargs: dict[str, Any] = {}
+        if memory_manager is not None:
+            # AgentCore Memory: recall is injected automatically and turns are
+            # extracted server-side into facts and preferences.
+            agent_kwargs["memory_manager"] = memory_manager
 
         self.supervisor = Agent(
             model=self.model,
             system_prompt=self._supervisor_prompt(),
-            tools=[
-                research_tool,
-                analysis_tool,
-                memory_store_tool,
-                memory_recall_tool,
-            ],
+            tools=[delegate_research, delegate_analysis],
             callback_handler=None,
+            **agent_kwargs,
         )
-
-        self._trace: list[dict] = []
-        self._session_id: str = str(uuid.uuid4())
 
     # ----- public API -----
 
@@ -153,50 +218,35 @@ class SupervisorAgent:
     def reset_trace(self) -> None:
         """Clear the execution trace (e.g. after recovering from a routing loop)."""
         self._trace.clear()
+        self._loop_tripped = False
 
-    def run(self, user_input: str, user_id: str = "default") -> dict[str, Any]:
+    def close(self) -> None:
+        """Release the Code Interpreter session (it also times out on its own)."""
+        self.sandbox.close()
+
+    def run(self, user_input: str) -> dict[str, Any]:
         """Process a user request through the orchestration pipeline.
 
         Returns a dict with keys: response, trace, session_id, loop_detected.
         """
         logger.info("Session %s | Processing: %s", self._session_id, user_input[:120])
+        self._loop_tripped = False
 
-        # Recall user preferences from semantic memory
-        preferences = self._recall_preferences(user_id)
+        # Route through the supervisor agent (may call the delegation tools).
+        # Relevant AgentCore memories are injected by the memory manager.
+        result = self.supervisor(user_input)
 
-        # Route through the supervisor agent
-        enriched_input = self._enrich_input(user_input, preferences)
-        result = self.supervisor(enriched_input)
+        self._record("supervisor_response", user_input, user_id=self.user_id)
 
-        # Record trace entry
-        trace_entry = {
-            "action": "supervisor_response",
-            "input_preview": user_input[:200],
-            "session_id": self._session_id,
-            "user_id": user_id,
-            "timestamp": datetime.datetime.now(datetime.UTC).isoformat(),
-        }
-        self._trace.append(trace_entry)
-
-        loop_detected = _check_hallucination_loop(self._trace)
+        loop_detected = self._loop_tripped or _check_hallucination_loop(self._trace)
         if loop_detected:
             logger.error("Breaking hallucination loop for session %s", self._session_id)
-            return {
-                "response": (
-                    "I detected a repetitive pattern in my reasoning and stopped "
-                    "to avoid producing unreliable output. Please rephrase your "
-                    "request or provide additional context."
-                ),
-                "trace": self.get_trace(),
-                "session_id": self._session_id,
-                "loop_detected": True,
-            }
 
         return {
-            "response": str(result),
+            "response": LOOP_DETECTED_MESSAGE if loop_detected else str(result),
             "trace": self.get_trace(),
             "session_id": self._session_id,
-            "loop_detected": False,
+            "loop_detected": loop_detected,
         }
 
     def get_trace(self) -> list[dict]:
@@ -204,70 +254,41 @@ class SupervisorAgent:
         return list(self._trace)
 
     def delegate_research(self, query: str) -> str:
-        """Delegate a research task to the Researcher agent.
-
-        Use this when the Supervisor classifies a request as RESEARCH
-        and wants to hand it off to the specialist Researcher agent
-        instead of handling it directly.
-        """
-        logger.info("Delegating to Researcher: %s", query[:80])
-        result = self.researcher(query)
-        self._trace.append({
-            "action": "delegate_research",
-            "input_preview": query[:200],
-            "session_id": self._session_id,
-            "timestamp": datetime.datetime.now(datetime.UTC).isoformat(),
-        })
-        return str(result)
+        """Delegate a research task to the Researcher agent."""
+        return self._delegate(self.researcher, "delegate_research", query)
 
     def delegate_analysis(self, query: str) -> str:
-        """Delegate an analysis task to the Analyst agent.
-
-        Use this when the Supervisor classifies a request as ANALYSIS
-        and wants to hand it off to the specialist Analyst agent
-        instead of handling it directly.
-        """
-        logger.info("Delegating to Analyst: %s", query[:80])
-        result = self.analyst(query)
-        self._trace.append({
-            "action": "delegate_analysis",
-            "input_preview": query[:200],
-            "session_id": self._session_id,
-            "timestamp": datetime.datetime.now(datetime.UTC).isoformat(),
-        })
-        return str(result)
+        """Delegate an analysis task to the Analyst agent."""
+        return self._delegate(self.analyst, "delegate_analysis", query)
 
     # ----- internal helpers -----
 
-    def _recall_preferences(self, user_id: str) -> str:
-        """Retrieve stored user preferences from AgentCore semantic memory."""
-        try:
-            recall_result = memory_recall_tool(
-                query=f"report preferences for user {user_id}",
-                namespace="agentic-observability",
-            )
-            if isinstance(recall_result, dict):
-                results = recall_result.get("results")
-                if not results:
-                    return ""
-                return ", ".join(str(item) for item in results)
-            return str(recall_result) if recall_result else ""
-        except Exception:
-            logger.debug(
-                "Could not recall preferences for user %s",
-                user_id,
-                exc_info=True,
-            )
-            return ""
+    def _record(self, action: str, text: str, **extra: Any) -> None:
+        self._trace.append({
+            "action": action,
+            "input_preview": text[:PREVIEW_CHARS],
+            "session_id": self._session_id,
+            **extra,
+            "timestamp": _utc_now(),
+        })
 
-    @staticmethod
-    def _enrich_input(user_input: str, preferences: str) -> str:
-        if not preferences:
-            return user_input
-        return (
-            f"{user_input}\n\n"
-            f"[User Preferences from Memory]: {preferences}"
-        )
+    def _delegate(self, agent: Agent, action: str, query: str) -> str:
+        """Record the delegation, then run the sub-agent unless it is looping.
+
+        The trace entry is written *before* the sub-agent runs, so a loop is
+        caught before more tokens are spent on it.
+        """
+        logger.info("%s: %s", action, query[:80])
+        self._record(action, query)
+
+        if self._loop_tripped or _check_hallucination_loop(self._trace):
+            self._loop_tripped = True
+            return DELEGATION_BLOCKED_MESSAGE
+
+        # Each delegation is a self-contained task: start the sub-agent from an
+        # empty history instead of re-sending every earlier delegation.
+        agent.messages.clear()
+        return str(agent(query))
 
     @staticmethod
     def _supervisor_prompt() -> str:
@@ -275,10 +296,11 @@ class SupervisorAgent:
             "You are the Supervisor Agent for Agentic Core Observability. "
             "Your job is to:\n"
             "1. Classify incoming requests as RESEARCH, ANALYSIS, or GENERAL.\n"
-            "2. Delegate RESEARCH tasks to the Researcher agent.\n"
-            "3. Delegate ANALYSIS tasks to the Analyst agent.\n"
+            "2. Hand RESEARCH tasks to the Researcher agent with the delegate_research tool.\n"
+            "3. Hand ANALYSIS tasks to the Analyst agent with the delegate_analysis tool.\n"
             "4. Handle GENERAL tasks directly.\n"
-            "5. Store useful user preferences to semantic memory for future recall.\n"
+            "5. Apply any remembered user facts or preferences that appear in your context.\n"
             "6. Always ground responses in retrieved data. If uncertain, say so.\n\n"
-            "Never fabricate data. If a source cannot be verified, state that clearly."
+            "Never fabricate data. If a source cannot be verified, state that clearly. "
+            "If a tool reports LOOP DETECTED, stop delegating and answer with what you have."
         )

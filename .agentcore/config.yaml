@@ -1,98 +1,67 @@
 # Agentic Core Observability - AgentCore Configuration
 # Author: A Taylor
-# Runtime, Memory, and Gateway settings for AgentCore deployment
+#
+# Reference settings for the Amazon Bedrock AgentCore deployment. The resources
+# themselves are provisioned by cdk/agent_stack.py; keep the two in sync.
 
 runtime:
-  name: "agentic-core-observability"
-  version: "1.0.0"
-  entry_point: "src.app:main"
+  name: "agentic_core_observability"      # AgentCore Runtime (container, ARM64)
+  version: "2.0.0"
+  image: "Dockerfile"                     # built and pushed to ECR by CDK
+  server: "src.runtime:app"               # BedrockAgentCoreApp: POST /invocations, GET /ping
+  handler: "src.app:invoke"               # one Supervisor per (user, runtime session)
   python_version: "3.12"
-  timeout_seconds: 900
-  max_concurrent_sessions: 50
+  protocol: "HTTP"
+  network_mode: "PUBLIC"
 
   environment:
-    AWS_REGION: "us-east-1"
+    BEDROCK_MODEL_ID: "us.anthropic.claude-sonnet-5-6"
+    AGENTCORE_MEMORY_ID: "${MemoryId}"    # CDK output
+    CODE_INTERPRETER_ID: "aws.codeinterpreter.v1"
     LOG_LEVEL: "INFO"
-    ENABLE_TRACING: "true"
-    OBSERVABILITY_MODE: "full"
 
-  resources:
-    memory_mb: 2048
-    ephemeral_storage_mb: 1024
-
-memory:
-  semantic:
-    enabled: true
-    namespace: "agentic-observability"
-    embedding_model: "amazon.titan-embed-text-v2:0"
-    vector_store: "default"
-    retention_days: 90
-    similarity_threshold: 0.75
-    max_results: 10
-    metadata_fields:
-      - "user_id"
-      - "report_type"
-      - "preference_category"
-      - "session_id"
+memory:                                   # AgentCore Memory (CfnMemory)
+  name: "agentic_core_observability_memory"
+  event_expiry_days: 90
+  strategies:
+    - type: "semantic"
+      name: "facts"
+      namespace: "/facts/{actorId}"
+    - type: "user_preference"
+      name: "preferences"
+      namespace: "/preferences/{actorId}"
+  recall:
+    min_score_preferences: 0.5
+    extraction: true                      # turns are extracted server-side
 
 tools:
-  code_interpreter:
-    enabled: true
-    sandbox: true
-    allowed_languages:
-      - "python"
-    max_execution_time_seconds: 120
-    max_output_size_kb: 512
+  code_interpreter:                       # AgentCore Code Interpreter (AWS-managed)
+    identifier: "aws.codeinterpreter.v1"
+    languages: ["python", "javascript", "typescript"]
+    session_timeout_seconds: 900
+    scope: "one sandbox per user session"
+    max_output_chars: 20000
 
-  browser:
-    enabled: true
-    provider: "nova_act"
-    headless: true
-    max_page_load_seconds: 30
-    allowed_domains:
-      - "*.amazonaws.com"
-      - "*.arxiv.org"
-      - "*.github.com"
-      - "*.wikipedia.org"
+  web_search:                             # AgentCore Web Search (AWS-managed)
+    tool_arn: "arn:aws:bedrock-agentcore:<region>:aws:tool/web-search.v1"
+    max_results: 25
+    snippet_chars: 1000
 
-gateway:
-  enabled: true
-  agents:
-    - name: "bedrock-research-agent"
-      type: "bedrock_agent"
-      agent_id: "${BEDROCK_RESEARCH_AGENT_ID}"
-      agent_alias_id: "${BEDROCK_RESEARCH_AGENT_ALIAS_ID}"
-      description: "Managed Bedrock Agent for deep research tasks and document synthesis"
-      protocol: "a2a"
-      timeout_seconds: 300
-
-    - name: "bedrock-analyst-agent"
-      type: "bedrock_agent"
-      agent_id: "${BEDROCK_ANALYST_AGENT_ID}"
-      agent_alias_id: "${BEDROCK_ANALYST_AGENT_ALIAS_ID}"
-      description: "Managed Bedrock Agent for data analysis and trend identification"
-      protocol: "a2a"
-      timeout_seconds: 300
+  http_request:                           # Strands vended tool
+    source: "strands.vended_tools"
 
 observability:
-  tracing:
-    enabled: true
-    provider: "aws_xray"
-    sample_rate: 1.0
-
-  metrics:
-    enabled: true
-    namespace: "AgenticCoreObservability"
-    publish_interval_seconds: 60
+  instrumentation: "aws-opentelemetry-distro"   # ADOT; replaces the X-Ray SDK
+  start_command: "opentelemetry-instrument python -m src.runtime"
+  destination: "CloudWatch GenAI Observability (traces, metrics, logs)"
+  prerequisite: "CloudWatch Transaction Search enabled once per account/Region"
 
   logging:
     level: "INFO"
     structured: true
-    include_trace_id: true
 
   hallucination_detection:
     enabled: true
     confidence_threshold: 0.85
-    max_retry_loops: 3
-    grounding_check: true
-    source_attribution: true
+    max_retry_loops: 5   # matches MAX_ROUTING_ITERATIONS in src/agents/supervisor.py
+    max_trace_entries: 1000

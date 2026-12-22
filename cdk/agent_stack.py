@@ -2,30 +2,40 @@
 # Copyright (c) 2026 A Taylor. All rights reserved.
 # Licensed under the MIT License.
 #
-# Provisions all AWS resources required by the Agentic Core Observability
-# platform: Bedrock Agent, IAM roles, Lambda layers, and AgentCore-compatible
-# resource tags for runtime discovery.
+# Provisions the Amazon Bedrock AgentCore resources the platform runs on:
+#   - AgentCore Runtime: hosts the Strands Supervisor, Researcher and Analyst
+#     (container image built from ../Dockerfile and pushed to ECR)
+#   - AgentCore Memory: long-term facts and user preferences per user
+#   - IAM execution role scoped to exactly what the agent calls
+# Code Interpreter and Web Search are AWS-managed AgentCore tools, so they need
+# permissions but no resources.
+#
+# This replaces the earlier Bedrock Agents (AWS::Bedrock::Agent), which AWS put
+# in maintenance mode on 2026-06-30 in favour of AgentCore.
 
 from __future__ import annotations
 
-from aws_cdk import (
-    RemovalPolicy,
-    Stack,
-    Tags,
-)
-from aws_cdk import (
-    aws_bedrock as bedrock,
-)
-from aws_cdk import (
-    aws_iam as iam,
-)
-from aws_cdk import (
-    aws_logs as logs,
-)
-from aws_cdk import (
-    aws_s3 as s3,
-)
+import os
+from pathlib import Path
+
+from aws_cdk import CfnOutput, Stack, Tags
+from aws_cdk import aws_bedrockagentcore as agentcore
+from aws_cdk import aws_ecr_assets as ecr_assets
+from aws_cdk import aws_iam as iam
 from constructs import Construct
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+# Bedrock cross-region inference profile used by every agent.
+# Override with BEDROCK_MODEL_ID at synth time.
+FOUNDATION_MODEL_ID = os.environ.get("BEDROCK_MODEL_ID", "us.anthropic.claude-sonnet-5-6")
+
+RUNTIME_NAME = "agentic_core_observability"
+MEMORY_NAME = "agentic_core_observability_memory"
+MEMORY_EVENT_EXPIRY_DAYS = 90
+# Must match FACTS_NAMESPACE / PREFERENCES_NAMESPACE in src/agents/memory.py.
+FACTS_NAMESPACE = "/facts/{actorId}"
+PREFERENCES_NAMESPACE = "/preferences/{actorId}"
 
 
 class AgenticCoreObservabilityStack(Stack):
@@ -35,110 +45,185 @@ class AgenticCoreObservabilityStack(Stack):
         super().__init__(scope, construct_id, **kwargs)
 
         # ------------------------------------------------------------------
-        # S3 Bucket - Agent artifacts and knowledge base storage
+        # AgentCore Memory - long-term facts and preferences per user
         # ------------------------------------------------------------------
-        artifacts_bucket = s3.Bucket(
+        memory = agentcore.CfnMemory(
             self,
-            "AgentArtifactsBucket",
-            bucket_name=f"agentic-observability-artifacts-{self.account}",
-            removal_policy=RemovalPolicy.RETAIN,
-            encryption=s3.BucketEncryption.S3_MANAGED,
-            block_public_access=s3.BlockPublicAccess.BLOCK_ALL,
-            versioned=True,
+            "AgentMemory",
+            name=MEMORY_NAME,
+            description="Long-term memory for Agentic Core Observability",
+            event_expiry_duration=MEMORY_EVENT_EXPIRY_DAYS,
+            memory_strategies=[
+                agentcore.CfnMemory.MemoryStrategyProperty(
+                    semantic_memory_strategy=agentcore.CfnMemory.SemanticMemoryStrategyProperty(
+                        name="facts",
+                        description="Facts learned from conversations",
+                        namespaces=[FACTS_NAMESPACE],
+                    )
+                ),
+                agentcore.CfnMemory.MemoryStrategyProperty(
+                    user_preference_memory_strategy=agentcore.CfnMemory.UserPreferenceMemoryStrategyProperty(
+                        name="preferences",
+                        description="Report format, sources and analysis depth preferences",
+                        namespaces=[PREFERENCES_NAMESPACE],
+                    )
+                ),
+            ],
         )
 
         # ------------------------------------------------------------------
-        # IAM Role - Bedrock Agent execution role
+        # Container image (ARM64, required by AgentCore Runtime)
         # ------------------------------------------------------------------
-        agent_role = iam.Role(
+        image = ecr_assets.DockerImageAsset(
             self,
-            "BedrockAgentRole",
-            assumed_by=iam.ServicePrincipal("bedrock.amazonaws.com"),
-            description="Execution role for the Agentic Core Observability Bedrock Agent",
+            "AgentImage",
+            directory=str(REPO_ROOT),
+            platform=ecr_assets.Platform.LINUX_ARM64,
         )
 
-        agent_role.add_to_policy(
+        # ------------------------------------------------------------------
+        # Runtime execution role (per the AgentCore Runtime permissions guide)
+        # ------------------------------------------------------------------
+        region, account = self.region, self.account
+        runtime_role = iam.Role(
+            self,
+            "RuntimeRole",
+            description="Execution role for the Agentic Core Observability AgentCore Runtime",
+            # Only AgentCore acting for this account and Region may assume it
+            # (prevents the confused-deputy problem).
+            assumed_by=iam.ServicePrincipal(
+                "bedrock-agentcore.amazonaws.com",
+                conditions={
+                    "StringEquals": {"aws:SourceAccount": account},
+                    "ArnLike": {"aws:SourceArn": f"arn:aws:bedrock-agentcore:{region}:{account}:*"},
+                },
+            ),
+        )
+        image.repository.grant_pull(runtime_role)
+
+        runtime_log_groups = f"arn:aws:logs:{region}:{account}:log-group:/aws/bedrock-agentcore/runtimes/*"
+        statements = [
             iam.PolicyStatement(
+                sid="RuntimeLogs",
+                actions=["logs:CreateLogGroup", "logs:DescribeLogStreams"],
+                resources=[runtime_log_groups],
+            ),
+            iam.PolicyStatement(
+                sid="RuntimeLogStreams",
+                actions=["logs:CreateLogStream", "logs:PutLogEvents"],
+                resources=[f"{runtime_log_groups}:log-stream:*"],
+            ),
+            iam.PolicyStatement(
+                sid="DescribeLogGroups",
+                actions=["logs:DescribeLogGroups"],
+                resources=[f"arn:aws:logs:{region}:{account}:log-group:*"],
+            ),
+            iam.PolicyStatement(
+                sid="Tracing",
                 actions=[
-                    "bedrock:InvokeModel",
-                    "bedrock:InvokeModelWithResponseStream",
+                    "xray:PutTraceSegments",
+                    "xray:PutTelemetryRecords",
+                    "xray:GetSamplingRules",
+                    "xray:GetSamplingTargets",
                 ],
+                resources=["*"],
+            ),
+            iam.PolicyStatement(
+                sid="Metrics",
+                actions=["cloudwatch:PutMetricData"],
+                resources=["*"],
+                conditions={"StringEquals": {"cloudwatch:namespace": "bedrock-agentcore"}},
+            ),
+            iam.PolicyStatement(
+                sid="WorkloadIdentity",
+                actions=[
+                    "bedrock-agentcore:GetWorkloadAccessToken",
+                    "bedrock-agentcore:GetWorkloadAccessTokenForJWT",
+                ],
+                resources=[
+                    f"arn:aws:bedrock-agentcore:{region}:{account}:workload-identity-directory/default",
+                    f"arn:aws:bedrock-agentcore:{region}:{account}:workload-identity-directory/default/workload-identity/{RUNTIME_NAME}-*",
+                ],
+            ),
+            iam.PolicyStatement(
+                sid="ModelInvocation",
+                actions=["bedrock:InvokeModel", "bedrock:InvokeModelWithResponseStream"],
                 resources=[
                     "arn:aws:bedrock:*::foundation-model/*",
-                    "arn:aws:bedrock:*:*:inference-profile/*",
+                    f"arn:aws:bedrock:*:{account}:inference-profile/*",
                 ],
-            )
-        )
-
-        agent_role.add_to_policy(
+            ),
             iam.PolicyStatement(
-                actions=["s3:GetObject", "s3:ListBucket"],
-                resources=[
-                    artifacts_bucket.bucket_arn,
-                    f"{artifacts_bucket.bucket_arn}/*",
+                sid="Memory",
+                actions=[
+                    "bedrock-agentcore:CreateEvent",
+                    "bedrock-agentcore:ListEvents",
+                    "bedrock-agentcore:RetrieveMemoryRecords",
                 ],
-            )
-        )
-
-        # ------------------------------------------------------------------
-        # CloudWatch Log Group - Observability
-        # ------------------------------------------------------------------
-        log_group = logs.LogGroup(
-            self,
-            "AgentLogGroup",
-            log_group_name="/agentic-core-observability/agents",
-            retention=logs.RetentionDays.ONE_MONTH,
-            removal_policy=RemovalPolicy.DESTROY,
-        )
-
-        # ------------------------------------------------------------------
-        # Bedrock Agent - Research Agent (managed, exposed via Gateway)
-        # ------------------------------------------------------------------
-        research_agent = bedrock.CfnAgent(
-            self,
-            "ResearchAgent",
-            agent_name="agentic-obs-research-agent",
-            agent_resource_role_arn=agent_role.role_arn,
-            foundation_model="us.anthropic.claude-sonnet-4-20250514",
-            instruction=(
-                "You are a Research Agent for the Agentic Core Observability platform. "
-                "Your role is to search authoritative sources, retrieve relevant documents, "
-                "and provide well-sourced summaries. Always cite your sources. "
-                "Never fabricate references or data."
+                resources=[memory.attr_memory_arn],
             ),
-            description="Managed Bedrock Agent for deep research tasks",
-            idle_session_ttl_in_seconds=600,
-            auto_prepare=True,
-        )
-
-        # ------------------------------------------------------------------
-        # Bedrock Agent - Analyst Agent
-        # ------------------------------------------------------------------
-        analyst_agent = bedrock.CfnAgent(
-            self,
-            "AnalystAgent",
-            agent_name="agentic-obs-analyst-agent",
-            agent_resource_role_arn=agent_role.role_arn,
-            foundation_model="us.anthropic.claude-sonnet-4-20250514",
-            instruction=(
-                "You are an Analyst Agent for the Agentic Core Observability platform. "
-                "Your role is to interpret data, identify trends, and produce concise "
-                "analytical summaries. Ground every conclusion in the data provided. "
-                "Flag low-confidence findings explicitly."
+            iam.PolicyStatement(
+                sid="CodeInterpreter",
+                actions=[
+                    "bedrock-agentcore:StartCodeInterpreterSession",
+                    "bedrock-agentcore:InvokeCodeInterpreter",
+                    "bedrock-agentcore:StopCodeInterpreterSession",
+                ],
+                resources=[
+                    # AWS-managed interpreter (account field is the literal "aws")
+                    f"arn:aws:bedrock-agentcore:{region}:aws:code-interpreter/*",
+                    f"arn:aws:bedrock-agentcore:{region}:{account}:code-interpreter/*",
+                ],
             ),
-            description="Managed Bedrock Agent for data analysis tasks",
-            idle_session_ttl_in_seconds=600,
-            auto_prepare=True,
-        )
-
-        self.artifacts_bucket = artifacts_bucket
-        self.agent_role = agent_role
-        self.log_group = log_group
-        self.research_agent = research_agent
-        self.analyst_agent = analyst_agent
+            iam.PolicyStatement(
+                sid="WebSearch",
+                actions=["bedrock-agentcore:InvokeWebSearch"],
+                resources=[f"arn:aws:bedrock-agentcore:{region}:aws:tool/web-search.v1"],
+            ),
+        ]
+        for statement in statements:
+            runtime_role.add_to_policy(statement)
 
         # ------------------------------------------------------------------
-        # Tags for AgentCore Runtime discovery
+        # AgentCore Runtime - hosts the Strands agents
+        # ------------------------------------------------------------------
+        runtime = agentcore.CfnRuntime(
+            self,
+            "AgentRuntime",
+            agent_runtime_name=RUNTIME_NAME,
+            description="Strands Supervisor, Researcher and Analyst with loop detection",
+            role_arn=runtime_role.role_arn,
+            agent_runtime_artifact=agentcore.CfnRuntime.AgentRuntimeArtifactProperty(
+                container_configuration=agentcore.CfnRuntime.ContainerConfigurationProperty(
+                    container_uri=image.image_uri,
+                ),
+            ),
+            network_configuration=agentcore.CfnRuntime.NetworkConfigurationProperty(
+                network_mode="PUBLIC",
+            ),
+            protocol_configuration="HTTP",
+            environment_variables={
+                "BEDROCK_MODEL_ID": FOUNDATION_MODEL_ID,
+                "AGENTCORE_MEMORY_ID": memory.attr_memory_id,
+                "LOG_LEVEL": "INFO",
+            },
+        )
+        # The role's policy must exist before the runtime first pulls the image.
+        runtime.node.add_dependency(runtime_role)
+
+        CfnOutput(self, "AgentRuntimeArn", value=runtime.attr_agent_runtime_arn,
+                  description="Invoke with bedrock-agentcore InvokeAgentRuntime")
+        CfnOutput(self, "AgentRuntimeId", value=runtime.attr_agent_runtime_id)
+        CfnOutput(self, "MemoryId", value=memory.attr_memory_id,
+                  description="Set as AGENTCORE_MEMORY_ID to use memory locally")
+
+        self.memory = memory
+        self.image = image
+        self.runtime_role = runtime_role
+        self.runtime = runtime
+
+        # ------------------------------------------------------------------
+        # Tags
         # ------------------------------------------------------------------
         Tags.of(self).add("project", "agentic-core-observability")
         Tags.of(self).add("managed-by", "aws-cdk")
