@@ -5,13 +5,14 @@
 runtime:
   name: "agentic-core-observability"
   version: "1.0.0"
-  entry_point: "src.app:main"
+  entry_point: "src.app:invoke"   # single-request handler; main() is the local REPL
   python_version: "3.12"
   timeout_seconds: 900
   max_concurrent_sessions: 50
 
   environment:
     AWS_REGION: "us-east-1"
+    BEDROCK_MODEL_ID: "us.anthropic.claude-sonnet-5-6"
     LOG_LEVEL: "INFO"
     ENABLE_TRACING: "true"
     OBSERVABILITY_MODE: "full"
@@ -50,9 +51,13 @@ tools:
     headless: true
     max_page_load_seconds: 30
     allowed_domains:
+      # "*.example.com" does not match the bare domain, so list both.
       - "*.amazonaws.com"
+      - "arxiv.org"
       - "*.arxiv.org"
+      - "github.com"
       - "*.github.com"
+      - "wikipedia.org"
       - "*.wikipedia.org"
 
 gateway:
@@ -93,6 +98,6 @@ observability:
   hallucination_detection:
     enabled: true
     confidence_threshold: 0.85
-    max_retry_loops: 3
+    max_retry_loops: 5   # matches MAX_ROUTING_ITERATIONS in src/agents/supervisor.py
     grounding_check: true
     source_attribution: true

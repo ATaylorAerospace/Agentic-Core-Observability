@@ -2,7 +2,7 @@
 # Copyright (c) 2026 A Taylor. All rights reserved.
 
 # Strands SDK - Agentic routing and orchestration
-strands-agents>=0.1.0
+strands-agents>=1.0.0
 strands-agents-tools>=0.1.0
 
 # AWS SDK

@@ -153,3 +153,116 @@ class TestSupervisorAndTools:
 
         recall = memory_recall_tool(query="pref", max_results=0)
         assert recall["max_results"] == 5
+
+
+class TestLoopSignaturesAndDelegation:
+    """Tests for the loop fixes and the Supervisor -> sub-agent delegation path."""
+
+    def test_different_inputs_with_same_action_are_not_a_loop(self):
+        """Five different user requests in a row must not be flagged as a loop."""
+        trace = [
+            {"action": "supervisor_response", "input_preview": f"question {i}"}
+            for i in range(MAX_ROUTING_ITERATIONS)
+        ]
+        assert _check_hallucination_loop(trace) is False
+
+    def test_works_on_a_deque(self):
+        """The trace is a bounded deque; detection must accept it."""
+        from collections import deque
+
+        trace = deque([{"action": "a", "input_preview": "x"}] * MAX_ROUTING_ITERATIONS)
+        assert _check_hallucination_loop(trace) is True
+
+    def test_trace_is_bounded(self):
+        """The trace keeps only the newest MAX_TRACE_ENTRIES entries."""
+        from src.agents.supervisor import MAX_TRACE_ENTRIES
+
+        agent = SupervisorAgent()
+        for i in range(MAX_TRACE_ENTRIES + 10):
+            agent._record("supervisor_response", f"q{i}")
+        trace = agent.get_trace()
+        assert len(trace) == MAX_TRACE_ENTRIES
+        assert trace[-1]["input_preview"] == f"q{MAX_TRACE_ENTRIES + 9}"
+
+    def test_supervisor_can_reach_sub_agents(self):
+        """The Supervisor model is given the delegation tools."""
+        agent = SupervisorAgent()
+        names = set(agent.supervisor.tool_names)
+        assert {"delegate_research", "delegate_analysis"} <= names
+
+    def test_delegation_runs_sub_agent_with_fresh_history(self):
+        """Each delegation clears the sub-agent history and records a trace entry."""
+
+        class FakeAgent:
+            def __init__(self):
+                self.messages = [{"role": "user", "content": "old"}]
+                self.calls = []
+
+            def __call__(self, query):
+                assert self.messages == []
+                self.calls.append(query)
+                return f"answer: {query}"
+
+        agent = SupervisorAgent()
+        agent.researcher = FakeAgent()
+        assert agent.delegate_research("photonics") == "answer: photonics"
+        assert agent.researcher.calls == ["photonics"]
+        assert agent.get_trace()[-1]["action"] == "delegate_research"
+
+    def test_repeated_delegation_is_blocked_before_spending_tokens(self):
+        """The Nth identical delegation is stopped without calling the sub-agent."""
+        from src.agents.supervisor import DELEGATION_BLOCKED_MESSAGE
+
+        calls = []
+        agent = SupervisorAgent()
+        agent.analyst = lambda q: calls.append(q) or "ok"
+        agent.analyst.messages = []  # type: ignore[attr-defined]
+        results = [agent.delegate_analysis("same") for _ in range(MAX_ROUTING_ITERATIONS)]
+        assert results[-1] == DELEGATION_BLOCKED_MESSAGE
+        assert len(calls) == MAX_ROUTING_ITERATIONS - 1
+        assert agent._loop_tripped is True
+
+    def test_run_reports_loop_tripped_during_turn(self, monkeypatch):
+        """A loop caught inside delegation is reported by run()."""
+        agent = SupervisorAgent()
+
+        def fake_supervisor(_prompt):
+            agent._loop_tripped = True
+            return "partial"
+
+        monkeypatch.setattr(agent, "supervisor", fake_supervisor)
+        result = agent.run("hello")
+        assert result["loop_detected"] is True
+        assert result["trace"][-1]["action"] == "supervisor_response"
+
+        # The next, ordinary turn starts clean.
+        monkeypatch.setattr(agent, "supervisor", lambda _p: "fine")
+        assert agent.run("next")["loop_detected"] is False
+
+
+class TestAppInvoke:
+    """Tests for the AgentCore Runtime entry point."""
+
+    def test_invoke_rejects_empty_prompt(self):
+        from src.app import invoke
+
+        assert "error" in invoke({"prompt": "  "})
+
+    def test_invoke_reuses_supervisor(self, monkeypatch):
+        import src.app as app_mod
+
+        app_mod._get_supervisor.cache_clear()
+        built = []
+
+        class FakeSupervisor:
+            def __init__(self, model_id, region):
+                built.append((model_id, region))
+
+            def run(self, prompt, user_id="default"):
+                return {"response": prompt, "user_id": user_id}
+
+        monkeypatch.setattr(app_mod, "SupervisorAgent", FakeSupervisor)
+        assert app_mod.invoke({"prompt": "a", "user_id": "u1"}) == {"response": "a", "user_id": "u1"}
+        app_mod.invoke({"prompt": "b"})
+        assert len(built) == 1
+        app_mod._get_supervisor.cache_clear()

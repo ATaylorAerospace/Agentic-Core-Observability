@@ -44,9 +44,11 @@ classifies it by intent (RESEARCH, ANALYSIS, or GENERAL), and delegates to the
 appropriate specialist agent.
 
 - **Framework:** Strands Agents SDK
-- **Model:** Amazon Bedrock (configurable)
+- **Model:** Amazon Bedrock, default `us.anthropic.claude-sonnet-5-6` (set `BEDROCK_MODEL_ID` to change it)
 - **Responsibilities:**
-  - Intent classification and task routing
+  - Intent classification and task routing via the `delegate_research` and
+    `delegate_analysis` tools (each delegation starts the sub-agent from a
+    fresh history, so earlier tasks are not re-sent as tokens)
   - Execution trace management
   - Hallucination-loop detection and circuit breaking
   - User preference enrichment via semantic memory
@@ -89,12 +91,14 @@ Bedrock Agents without managing their lifecycle directly.
 The platform implements multi-layer observability:
 
 1. **Execution Tracing:** Every agent action is recorded in a structured trace
-   array. Traces include action type, input preview, session ID, and timestamps.
+   that keeps the newest 1,000 entries. Traces include action type, input
+   preview, session ID, and timestamps.
 
 2. **Hallucination-Loop Detection:** The Supervisor monitors its own trace for
-   repetitive routing patterns. If the same action is taken N times in
-   succession without meaningful progress, the loop is broken and the user
-   receives a transparent explanation.
+   repetitive routing patterns. If the same action is taken with the same
+   input 5 times in succession, the loop is broken and the user receives a
+   transparent explanation. Delegations are recorded before the sub-agent
+   runs, so a looping delegation is blocked before it spends more tokens.
 
 3. **Confidence Scoring:** Tools return a `confidence` field with every result.
    Responses below the configured threshold (0.85) trigger additional
@@ -111,18 +115,22 @@ The platform implements multi-layer observability:
 Infrastructure is defined as code using AWS CDK (Python). A single
 `cdk deploy` provisions:
 
-- Bedrock Agents (Research + Analyst) with IAM roles
+- Bedrock Agents (Research + Analyst) with `live` aliases and IAM roles
+- Stack outputs with each agent and alias ID for `.agentcore/config.yaml`
 - S3 bucket for artifacts and knowledge base documents
 - CloudWatch Log Group for centralized observability
 - Resource tags for AgentCore Runtime discovery
 
 The Strands-based agents are deployed via AgentCore Runtime using the
-`.agentcore/config.yaml` configuration file.
+`.agentcore/config.yaml` configuration file. The runtime calls
+`src.app:invoke`, a single-request handler that reuses one Supervisor
+across invocations.
 
 ## Security
 
 - All S3 buckets enforce `BlockPublicAccess.BLOCK_ALL`
-- Bedrock Agent roles follow least-privilege IAM policies
+- Bedrock Agent roles follow least-privilege IAM policies, and their trust
+  policy only lets Bedrock assume them on behalf of your own account
 - Code Interpreter runs in a sandboxed environment
 - Browser tool restricts navigation to an allowlist of domains
 - No credentials are stored in code; all secrets use environment variables

@@ -1,4 +1,4 @@
-![thermalagent](docs/agenticworkflow.png)
+![Agentic Core Observability architecture](docs/agenticworkflow.png)
 
 # 🔭 Agentic Core Observability
 
@@ -44,25 +44,26 @@ Wire up a Strands SDK supervisor that routes tasks to specialized agents, deploy
                      +----------+----------+
                                 |
                                 v
-                     +----------+----------+
-                     |  Supervisor Agent    |  <-- Strands SDK Orchestrator
-                     |  (Intent Router)     |
-                     +----+----------+-----+
-                          |          |
-               +----------+    +-----+--------+
-               |               |              |
-          +----v----+   +-----v-----+  +------v------+
-          |Researcher|  |  Analyst   |  |  Semantic   |
-          |  Agent   |  |   Agent    |  |  Memory     |
-          +----+-----+  +-----+-----+  +-------------+
-               |               |
-    +----------+-----+ +------+--------+
-    | Bedrock Agent  | | Code          |
-    | (A2A Gateway)  | | Interpreter   |
-    +----------------+ +---------------+
+                                | src.app:invoke
+                                v
+                     +----------+----------+       +-------------+
+                     |  Supervisor Agent    |<----->|  Semantic   |
+                     |  (Strands SDK)       |       |  Memory     |
+                     +----+----------+-----+       +-------------+
+         delegate_research|          |delegate_analysis
+                     +----v----+  +--v--------+
+                     |Researcher|  |  Analyst  |
+                     |  Agent   |  |   Agent   |
+                     +----+-----+  +-----+-----+
+                          |              |
+            +-------------+--+   +-------+--------+
+            | Browser (Nova  |   | Code           |
+            | Act) + Bedrock |   | Interpreter +  |
+            | Agent (A2A)    |   | Bedrock (A2A)  |
+            +----------------+   +----------------+
 ```
 
-**Supervisor Agent** receives every request, classifies intent (RESEARCH / ANALYSIS / GENERAL), and routes to the right specialist. It maintains a full execution trace and runs hallucination-loop detection on every cycle.
+**Supervisor Agent** receives every request, classifies intent (RESEARCH / ANALYSIS / GENERAL), and hands work to the right specialist through its `delegate_research` and `delegate_analysis` tools. It maintains a bounded execution trace and runs hallucination-loop detection on every step.
 
 **Researcher Agent** gathers information from authoritative sources using the AgentCore Browser tool (Nova Act) and delegates deep synthesis tasks to a managed Bedrock Agent via the A2A Gateway.
 
@@ -126,8 +127,18 @@ python -m tests.test_connection
 python -m src.app
 
 # With custom configuration
-python -m src.app --model-id us.anthropic.claude-sonnet-4-20250514 --region us-east-1 --user-id your-user-id
+python -m src.app --model-id us.anthropic.claude-sonnet-5-6 --region us-east-1 --user-id your-user-id
 ```
+
+The default model is the Bedrock cross-region inference profile `us.anthropic.claude-sonnet-5-6`. Set these environment variables to change defaults without editing code:
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `BEDROCK_MODEL_ID` | `us.anthropic.claude-sonnet-5-6` | Model / inference profile for all agents (and the CDK stack) |
+| `AWS_REGION` | `us-east-1` | Bedrock and AgentCore region |
+| `LOG_LEVEL` | `INFO` | Application log level |
+
+On AgentCore Runtime, the entry point is `src.app:invoke`, which takes a payload such as `{"prompt": "...", "user_id": "..."}` and reuses one Supervisor across invocations. `python -m src.app` is the local interactive loop.
 
 ### Deploy Infrastructure
 
@@ -137,6 +148,8 @@ pip install -r ../src/requirements.txt
 cdk bootstrap
 cdk deploy
 ```
+
+The stack outputs `ResearchAgentId`, `ResearchAgentAliasId`, `AnalystAgentId` and `AnalystAgentAliasId`. Those are the values for the `BEDROCK_*_AGENT_ID` and `BEDROCK_*_AGENT_ALIAS_ID` variables in `.agentcore/config.yaml`.
 
 ### Verify the Connection
 
@@ -162,11 +175,12 @@ This repository demonstrates three distinct integration patterns running in a si
 
 ### Tool Registry
 
+- `delegate_research` / `delegate_analysis` - Supervisor tools that hand a task to the Researcher or Analyst agent (each delegation starts from a fresh sub-agent history)
 - `research_tool` - Structured source retrieval with confidence scoring
 - `analysis_tool` - Multi-mode data analysis (summary, trend, comparison, sentiment) with input validation logging
 - `memory_store_tool` - Persist content to AgentCore semantic memory
 - `memory_recall_tool` - Vector similarity search over stored memory
-- `http_request` - Direct HTTP calls via Strands tools
+- `http_request` - Direct HTTP calls (Strands vended tool)
 - **Code Interpreter** - Sandboxed Python execution (AgentCore built-in)
 - **Browser / Nova Act** - Headless web navigation with domain allowlisting
 
@@ -178,7 +192,7 @@ This is the heart of the project. Every agent interaction is observable at multi
 
 ### Hallucination Loop Detection
 
-The Supervisor monitors its own execution trace for repetitive routing patterns. When the same action fires N times without meaningful progress, the circuit breaks:
+The Supervisor monitors its own execution trace for repetitive routing patterns. When the same action fires with the same input 5 times in a row, the circuit breaks. Different requests in a row are never mistaken for a loop. Delegations are recorded *before* the sub-agent runs, so a looping delegation is stopped before it spends more tokens:
 
 ```python
 # The agent stops itself and tells you why
@@ -197,7 +211,7 @@ Every tool response includes a `confidence` field. Responses below the threshold
 
 ### Trace Inspection
 
-Pull the full execution trace at any time during an interactive session. Every trace entry includes a UTC timestamp for latency analysis and event correlation:
+Pull the execution trace at any time during an interactive session. Every trace entry includes a UTC timestamp for latency analysis and event correlation. The trace keeps the newest 1,000 entries so long sessions don't grow memory without limit:
 
 ```
 You > trace
@@ -218,14 +232,17 @@ Distributed tracing across all agent invocations, memory lookups, and Gateway ca
 
 ### Structured Logging
 
-JSON-formatted logs with trace IDs for correlation. Query patterns across sessions using CloudWatch Log Insights. Invalid tool inputs (such as unrecognized `analysis_type` values) are logged at WARNING level for easy debugging.
+JSON-formatted logs with trace IDs for correlation. Query patterns across sessions using CloudWatch Log Insights. The log level follows the `LOG_LEVEL` environment variable. Invalid tool inputs (such as unrecognized `analysis_type` values) are logged at WARNING level for easy debugging.
 
 ---
 
 ## 🧩 Components
 
 ### 🧠 Supervisor Agent (`src/agents/supervisor.py`)
-Receives every request, classifies intent, and routes to specialists. Maintains a full execution trace with UTC timestamps and runs hallucination-loop detection on every cycle. Exposes `delegate_research()` and `delegate_analysis()` methods for explicit sub-agent delegation with full trace recording.
+Receives every request, classifies intent, and routes to specialists through the `delegate_research` and `delegate_analysis` tools. Maintains a bounded execution trace with UTC timestamps and runs hallucination-loop detection on every step, including inside delegations.
+
+### 🚪 Application Entry Point (`src/app.py`)
+`invoke()` handles single requests on AgentCore Runtime and reuses one Supervisor across calls. `cli()` / `main()` run the local interactive loop, which stays alive through transient errors such as throttling.
 
 ### 🛠️ Custom Tools (`src/agents/tools.py`)
 `@tool`-decorated functions for research, analysis, and memory operations with built-in confidence scoring. Invalid inputs are caught and logged at WARNING level before falling back to safe defaults.
@@ -234,13 +251,13 @@ Receives every request, classifies intent, and routes to specialists. Maintains 
 Runtime, memory, and gateway configuration — semantic memory, X-Ray tracing, and Bedrock Agent A2A routing.
 
 ### 🏗️ CDK Infrastructure (`cdk/agent_stack.py`)
-Full AWS stack — Bedrock Agent, IAM roles, S3 buckets, and CloudWatch log groups deployed via CDK. The `cdk/cdk.json` file provides CDK CLI compatibility for `cdk synth`, `cdk diff`, and `cdk deploy`.
+Full AWS stack — Bedrock Agents with `live` aliases, IAM roles, S3 buckets, and CloudWatch log groups deployed via CDK, with stack outputs for every agent and alias ID. The `cdk/cdk.json` file provides CDK CLI compatibility for `cdk synth`, `cdk diff`, and `cdk deploy`.
 
 ### 🧪 Connection Tests (`tests/test_connection.py`)
 5-point environment verification: AWS credentials, Bedrock access, SDK import, Supervisor init, and tool registration.
 
 ### 🧪 Hallucination Loop Tests (`tests/test_hallucination_loop.py`)
-Dedicated unit tests for the hallucination-loop detection logic — covers empty traces, threshold boundaries, varied vs identical actions, custom thresholds, and edge cases.
+Dedicated unit tests for the hallucination-loop detection logic — covers empty traces, threshold boundaries, varied vs identical actions, custom thresholds, and edge cases. Also covers Supervisor-to-sub-agent delegation, loops caught inside a delegation, the bounded trace, and the `invoke()` entry point. Runs offline, with no AWS credentials needed.
 
 ---
 
@@ -262,7 +279,9 @@ Agentic-Core-Observability/
 │   ├── agent_stack.py           # Infrastructure stack (Bedrock, IAM, S3, Logs)
 │   └── cdk.json                 # CDK CLI configuration
 ├── docs/
-│   └── ARCHITECTURE.md          # Detailed architecture documentation
+│   ├── ARCHITECTURE.md          # Detailed architecture documentation
+│   ├── agenticworkflow.png      # Architecture diagram shown above
+│   └── agenticworkflow.html     # Diagram source (render to PNG at 2x)
 ├── tests/
 │   ├── __init__.py              # Test package init
 │   ├── test_connection.py       # Environment and connection verification
@@ -270,7 +289,6 @@ Agentic-Core-Observability/
 ├── .gitignore                   # Git ignore rules for Python, IDE, CDK, OS files
 ├── pyproject.toml               # Modern Python packaging and tool configuration
 ├── CONTRIBUTING.md              # Contribution guidelines and PR workflow
-├── CHANGELOG.md                 # Version history and release notes
 ├── LICENSE
 └── README.md
 ```
@@ -280,7 +298,7 @@ Agentic-Core-Observability/
 ## 🔐 Security
 
 - S3 buckets enforce `BlockPublicAccess.BLOCK_ALL` with versioning enabled
-- Bedrock Agent roles follow least-privilege IAM policies
+- Bedrock Agent roles follow least-privilege IAM policies, and only Bedrock acting for your own account can assume them (`aws:SourceAccount` condition)
 - Code Interpreter runs in a sandboxed environment with execution time limits
 - Browser tool restricts navigation to an explicit domain allowlist
 - No credentials stored in code; all secrets use environment variables or AWS IAM roles
@@ -323,9 +341,12 @@ Copyright (c) 2026 A Taylor. All rights reserved.
 
 Have questions, ideas, or want to collaborate? Reach out directly:
 
-**A Taylor** ·<p align="left">
+<p align="center">
   <a href="https://ataylor.getform.com/5w8wz">
     <img src="https://img.shields.io/badge/Contact_A_Taylor-Get_In_Touch-brightgreen?logo=mail.ru&logoColor=white" alt="Contact A Taylor" />
   </a>
 </p>
+
 ---
+
+**A Taylor** · [Contact](https://ataylor.getform.com/5w8wz)
