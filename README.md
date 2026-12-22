@@ -9,9 +9,9 @@
 [![AgentCore](https://img.shields.io/badge/AgentCore-Runtime-orange?logo=amazonaws&logoColor=white)](https://aws.amazon.com/agentcore/)
 [![Contact A Taylor](https://img.shields.io/badge/Contact-A%20Taylor-brightgreen?logo=mail.ru&logoColor=white)](https://ataylor.getform.com/5w8wz)
 
-> **Advanced AI architecture demonstrating enterprise orchestration using Bedrock Agents, Strands SDK, and AgentCore Runtime.**
+> **Advanced AI architecture demonstrating enterprise orchestration using Strands SDK on Amazon Bedrock AgentCore: Runtime, Memory, Code Interpreter and Web Search.**
 
-*Multi agent routing · Observability tracing · Hallucination detection · Semantic memory · Agent-to-Agent orchestration*
+*Multi agent routing · Observability tracing · Hallucination detection · AgentCore Memory · AgentCore Runtime*
 
 ---
 
@@ -23,16 +23,16 @@ Multi-agent systems are powerful — but opaque. When a supervisor routes tasks 
 
 ## ✨ The Solution
 
-Wire up a Strands SDK supervisor that routes tasks to specialized agents, deploy the whole thing on AgentCore Runtime with semantic memory baked in, and connect managed Bedrock Agents through the Gateway for true Agent-to-Agent orchestration. Then wrap every layer in observability so you can actually see what your agents are doing and catch them before they spin out.
+Wire up a Strands SDK supervisor that routes tasks to specialized agents, deploy the whole thing on Amazon Bedrock AgentCore Runtime with AgentCore Memory baked in, and give each specialist AgentCore's managed tools: Web Search for the Researcher and a sandboxed Code Interpreter for the Analyst. Then wrap every layer in observability so you can actually see what your agents are doing and catch them before they spin out.
 
 | Layer | What It Does | Status |
 |-------|-------------|--------|
 | 🧠 **Supervisor Agent** | Intent classification and routing (RESEARCH / ANALYSIS / GENERAL) | ✅ Live |
-| 🔍 **Researcher Agent** | Source retrieval via Nova Act browser + Bedrock A2A Gateway | ✅ Live |
-| 📊 **Analyst Agent** | Data interpretation in sandboxed Code Interpreter | ✅ Live |
-| 💾 **Semantic Memory** | Vector similarity recall of user preferences across sessions | ✅ Live |
+| 🔍 **Researcher Agent** | Live, cited sources via AgentCore Web Search + HTTP requests | ✅ Live |
+| 📊 **Analyst Agent** | Runs real code in an AgentCore Code Interpreter sandbox | ✅ Live |
+| 💾 **AgentCore Memory** | Facts and preferences recalled automatically across sessions | ✅ Live |
 | 🛡️ **Hallucination Guard** | Loop detection and circuit-breaking on repetitive patterns | ✅ Live |
-| 📈 **Observability Stack** | X-Ray tracing, structured logging, confidence scoring | ✅ Live |
+| 📈 **Observability Stack** | OpenTelemetry (ADOT) tracing, CloudWatch GenAI Observability, structured logs | ✅ Live |
 
 ---
 
@@ -42,14 +42,12 @@ Wire up a Strands SDK supervisor that routes tasks to specialized agents, deploy
                      +---------------------+
                      |   User / Client     |
                      +----------+----------+
-                                |
+                                | InvokeAgentRuntime
                                 v
-                                | src.app:invoke
-                                v
-                     +----------+----------+       +-------------+
-                     |  Supervisor Agent    |<----->|  Semantic   |
-                     |  (Strands SDK)       |       |  Memory     |
-                     +----+----------+-----+       +-------------+
+  AgentCore Runtime  +----------+----------+       +-----------------+
+  (one Supervisor    |  Supervisor Agent    |<----->| AgentCore Memory|
+   per user session) |  (Strands SDK)       |       | facts + prefs   |
+                     +----+----------+-----+       +-----------------+
          delegate_research|          |delegate_analysis
                      +----v----+  +--v--------+
                      |Researcher|  |  Analyst  |
@@ -57,19 +55,20 @@ Wire up a Strands SDK supervisor that routes tasks to specialized agents, deploy
                      +----+-----+  +-----+-----+
                           |              |
             +-------------+--+   +-------+--------+
-            | Browser (Nova  |   | Code           |
-            | Act) + Bedrock |   | Interpreter +  |
-            | Agent (A2A)    |   | Bedrock (A2A)  |
+            | AgentCore Web  |   | AgentCore Code |
+            | Search + HTTP  |   | Interpreter    |
             +----------------+   +----------------+
 ```
 
-**Supervisor Agent** receives every request, classifies intent (RESEARCH / ANALYSIS / GENERAL), and hands work to the right specialist through its `delegate_research` and `delegate_analysis` tools. It maintains a bounded execution trace and runs hallucination-loop detection on every step.
+**Supervisor Agent** receives every request, classifies intent (RESEARCH / ANALYSIS / GENERAL), and hands work to the right specialist through its `delegate_research` and `delegate_analysis` tools. It maintains a bounded execution trace and runs hallucination-loop detection on every step. Each user session gets its own Supervisor, so conversations, sandboxes and memories never mix between users.
 
-**Researcher Agent** gathers information from authoritative sources using the AgentCore Browser tool (Nova Act) and delegates deep synthesis tasks to a managed Bedrock Agent via the A2A Gateway.
+**Researcher Agent** gathers information from authoritative sources with AgentCore Web Search and calls APIs or specific URLs with `http_request`, citing the URL of every source.
 
-**Analyst Agent** interprets data and identifies trends using the AgentCore Code Interpreter in a sandboxed Python environment.
+**Analyst Agent** interprets data and identifies trends by running code in an AgentCore Code Interpreter sandbox instead of estimating.
 
-**Semantic Memory** stores and recalls user preferences (report format, preferred sources, analysis depth) so the system gets smarter with each session.
+**AgentCore Memory** stores facts and user preferences (report format, preferred sources, analysis depth). Relevant memories are injected into context automatically and new ones are extracted from each conversation, so the system gets smarter with each session.
+
+> **Why AgentCore?** Version 1 used managed Bedrock Agents, which AWS put in maintenance mode on 2026-06-30. AWS recommends AgentCore instead, and for custom multi-agent orchestration like this, code-defined Strands agents on AgentCore Runtime.
 
 For the full technical breakdown, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
@@ -79,7 +78,7 @@ For the full technical breakdown, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.m
 
 ### 1. Enterprise Research Automation
 
-Deploy the Researcher Agent to continuously monitor and synthesize information from multiple sources — regulatory filings, competitor announcements, market reports — with full provenance tracking and confidence scoring on every finding.
+Deploy the Researcher Agent to continuously monitor and synthesize information from multiple sources — regulatory filings, competitor announcements, market reports — with full provenance tracking and a cited source URL on every finding.
 
 ### 2. Real-Time Operational Analytics
 
@@ -87,11 +86,11 @@ Route live telemetry and business metrics through the Analyst Agent for automate
 
 ### 3. AI-Augmented Customer Support
 
-Use the Supervisor's intent classification to triage incoming requests, retrieve relevant knowledge via semantic memory, and generate grounded responses. Hallucination loop detection ensures the system never spirals into fabricated answers.
+Use the Supervisor's intent classification to triage incoming requests, recall relevant customer context from AgentCore Memory, and generate grounded responses. Hallucination loop detection ensures the system never spirals into fabricated answers.
 
 ### 4. Multi-Agent DevOps Orchestration
 
-Coordinate incident response across specialized agents — one retrieves logs and traces via the Browser tool, another analyzes error patterns in the Code Interpreter, while semantic memory recalls past incident resolutions and runbooks for faster MTTR.
+Coordinate incident response across specialized agents — one researches known issues and vendor advisories via Web Search and HTTP APIs, another analyzes error patterns in the Code Interpreter, while AgentCore Memory recalls past incident resolutions and runbooks for faster MTTR.
 
 ---
 
@@ -101,7 +100,8 @@ Coordinate incident response across specialized agents — one retrieves logs an
 
 - Python 3.12+
 - AWS CLI configured with valid credentials
-- Access to Amazon Bedrock models
+- Access to Amazon Bedrock models and Amazon Bedrock AgentCore
+- Docker and Node.js (for `cdk deploy`, which builds the ARM64 image)
 
 ### Installation
 
@@ -120,7 +120,7 @@ pip install -r src/requirements.txt
 python -m tests.test_connection
 ```
 
-### Run the Agent
+### Run the Agent Locally
 
 ```bash
 # Interactive mode
@@ -130,26 +130,28 @@ python -m src.app
 python -m src.app --model-id us.anthropic.claude-sonnet-5-6 --region us-east-1 --user-id your-user-id
 ```
 
-The default model is the Bedrock cross-region inference profile `us.anthropic.claude-sonnet-5-6`. Set these environment variables to change defaults without editing code:
+Local runs call the same AgentCore Web Search and Code Interpreter services, so your AWS identity needs those permissions too. Set these environment variables to change defaults without editing code:
 
 | Variable | Default | Purpose |
 |---|---|---|
 | `BEDROCK_MODEL_ID` | `us.anthropic.claude-sonnet-5-6` | Model / inference profile for all agents (and the CDK stack) |
 | `AWS_REGION` | `us-east-1` | Bedrock and AgentCore region |
+| `AGENTCORE_MEMORY_ID` | *(unset: no memory)* | AgentCore Memory resource; the `MemoryId` stack output |
+| `CODE_INTERPRETER_ID` | `aws.codeinterpreter.v1` | Code Interpreter to use (AWS-managed by default) |
 | `LOG_LEVEL` | `INFO` | Application log level |
 
-On AgentCore Runtime, the entry point is `src.app:invoke`, which takes a payload such as `{"prompt": "...", "user_id": "..."}` and reuses one Supervisor across invocations. `python -m src.app` is the local interactive loop.
-
-### Deploy Infrastructure
+### Deploy to AgentCore
 
 ```bash
 cd cdk
-pip install -r ../src/requirements.txt
+pip install -r requirements.txt
 cdk bootstrap
 cdk deploy
 ```
 
-The stack outputs `ResearchAgentId`, `ResearchAgentAliasId`, `AnalystAgentId` and `AnalystAgentAliasId`. Those are the values for the `BEDROCK_*_AGENT_ID` and `BEDROCK_*_AGENT_ALIAS_ID` variables in `.agentcore/config.yaml`.
+The stack builds the ARM64 container, pushes it to Amazon ECR, and creates the AgentCore Runtime, the AgentCore Memory resource and a least-privilege execution role. It outputs `AgentRuntimeArn`, `AgentRuntimeId` and `MemoryId`. Enable CloudWatch Transaction Search once per account and Region so traces show up in CloudWatch GenAI Observability.
+
+Invoke the deployed agent with the `bedrock-agentcore` `InvokeAgentRuntime` API, passing a payload such as `{"prompt": "...", "user_id": "..."}`. Each runtime session gets its own Supervisor.
 
 ### Verify the Connection
 
@@ -169,20 +171,16 @@ This repository demonstrates three distinct integration patterns running in a si
 
 | Protocol | Component | Purpose |
 |---|---|---|
-| **Strands Native** | Supervisor, Researcher, Analyst | Direct tool invocation via `@tool` decorators |
-| **AgentCore Gateway (A2A)** | Bedrock Research Agent | Agent-to-Agent orchestration across managed and custom agents |
-| **AgentCore Built-in** | Code Interpreter, Browser (Nova Act) | Sandboxed code execution and live web navigation |
+| **Strands Native** | Supervisor, Researcher, Analyst | Direct tool invocation via `@tool` decorators and Strands vended tools |
+| **AgentCore Built-in Tools** | Web Search, Code Interpreter | Live cited search and sandboxed code execution, fully AWS-managed |
+| **AgentCore Memory** | Supervisor | Automatic recall and server-side extraction through a Strands `MemoryManager` |
 
 ### Tool Registry
 
 - `delegate_research` / `delegate_analysis` - Supervisor tools that hand a task to the Researcher or Analyst agent (each delegation starts from a fresh sub-agent history)
-- `research_tool` - Structured source retrieval with confidence scoring
-- `analysis_tool` - Multi-mode data analysis (summary, trend, comparison, sentiment) with input validation logging
-- `memory_store_tool` - Persist content to AgentCore semantic memory
-- `memory_recall_tool` - Vector similarity search over stored memory
+- `web_search` - AgentCore Web Search: live results with title, URL, snippet and publish date
 - `http_request` - Direct HTTP calls (Strands vended tool)
-- **Code Interpreter** - Sandboxed Python execution (AgentCore built-in)
-- **Browser / Nova Act** - Headless web navigation with domain allowlisting
+- `run_code` - AgentCore Code Interpreter: Python, JavaScript or TypeScript in a per-session sandbox
 
 ---
 
@@ -205,9 +203,9 @@ The Supervisor monitors its own execution trace for repetitive routing patterns.
 
 No more silent hallucination spirals burning tokens in a loop. The agent catches itself, stops, and gives you a transparent explanation.
 
-### Confidence Scoring
+### Tool Status
 
-Every tool response includes a `confidence` field. Responses below the threshold (default 0.85) trigger additional verification or a low-confidence disclaimer to the user.
+Every tool result carries a `status` of `ok` or `error`. A failed AWS call comes back to the model as an error instead of aborting the turn, so the agent can say what it could not verify. A `_is_low_confidence()` helper (default floor 0.85) is available for scoring sources.
 
 ### Trace Inspection
 
@@ -226,13 +224,13 @@ You > trace
 ]
 ```
 
-### AWS X-Ray Integration
+### OpenTelemetry Tracing (ADOT)
 
-Distributed tracing across all agent invocations, memory lookups, and Gateway calls. Configured in `.agentcore/config.yaml` with a default sample rate of 1.0 (every request traced).
+The container starts under `opentelemetry-instrument` from the AWS Distro for OpenTelemetry, so every model call, tool call and agent step appears as a span in CloudWatch GenAI Observability, with token usage. This replaces the AWS X-Ray SDK, which AWS put in maintenance mode.
 
 ### Structured Logging
 
-JSON-formatted logs with trace IDs for correlation. Query patterns across sessions using CloudWatch Log Insights. The log level follows the `LOG_LEVEL` environment variable. Invalid tool inputs (such as unrecognized `analysis_type` values) are logged at WARNING level for easy debugging.
+AgentCore Runtime writes JSON logs with request and session IDs to `/aws/bedrock-agentcore/runtimes/...`. Query patterns across sessions using CloudWatch Log Insights. The log level follows the `LOG_LEVEL` environment variable.
 
 ---
 
@@ -241,23 +239,30 @@ JSON-formatted logs with trace IDs for correlation. Query patterns across sessio
 ### 🧠 Supervisor Agent (`src/agents/supervisor.py`)
 Receives every request, classifies intent, and routes to specialists through the `delegate_research` and `delegate_analysis` tools. Maintains a bounded execution trace with UTC timestamps and runs hallucination-loop detection on every step, including inside delegations.
 
-### 🚪 Application Entry Point (`src/app.py`)
-`invoke()` handles single requests on AgentCore Runtime and reuses one Supervisor across calls. `cli()` / `main()` run the local interactive loop, which stays alive through transient errors such as throttling.
+### 🛠️ AgentCore Tools (`src/agents/tools.py`)
+`web_search` (AgentCore Web Search) and `run_code` (AgentCore Code Interpreter). Results are trimmed to keep token use down, and expired sandbox sessions restart automatically.
 
-### 🛠️ Custom Tools (`src/agents/tools.py`)
-`@tool`-decorated functions for research, analysis, and memory operations with built-in confidence scoring. Invalid inputs are caught and logged at WARNING level before falling back to safe defaults.
+### 💾 AgentCore Memory (`src/agents/memory.py`)
+Attaches AgentCore Memory to the Supervisor through a Strands `MemoryManager`, scoped to the user. Optional: without `AGENTCORE_MEMORY_ID` the agent runs without memory.
 
-### 💾 AgentCore Config (`.agentcore/config.yaml`)
-Runtime, memory, and gateway configuration — semantic memory, X-Ray tracing, and Bedrock Agent A2A routing.
+### 🚪 Entry Points (`src/app.py`, `src/runtime.py`)
+`src/runtime.py` serves the agent on AgentCore Runtime (`POST /invocations`, `GET /ping`). `invoke()` keeps one Supervisor per user session. `python -m src.app` is the local interactive loop, which stays alive through transient errors such as throttling.
+
+### 🐳 Container (`Dockerfile`)
+ARM64 image that AgentCore Runtime runs as a non-root user, started under ADOT.
+
+### 📋 AgentCore Config (`.agentcore/config.yaml`)
+Reference settings for the runtime, memory strategies, tools and observability, kept in sync with the CDK stack.
 
 ### 🏗️ CDK Infrastructure (`cdk/agent_stack.py`)
-Full AWS stack — Bedrock Agents with `live` aliases, IAM roles, S3 buckets, and CloudWatch log groups deployed via CDK, with stack outputs for every agent and alias ID. The `cdk/cdk.json` file provides CDK CLI compatibility for `cdk synth`, `cdk diff`, and `cdk deploy`.
+AgentCore Runtime, AgentCore Memory, the ECR container image and a least-privilege execution role, with stack outputs for the runtime and memory IDs. The `cdk/cdk.json` file provides CDK CLI compatibility for `cdk synth`, `cdk diff`, and `cdk deploy`.
 
-### 🧪 Connection Tests (`tests/test_connection.py`)
-5-point environment verification: AWS credentials, Bedrock access, SDK import, Supervisor init, and tool registration.
+### 🧪 Tests (`tests/`)
+- `test_connection.py` - 5-point environment check: AWS credentials, Bedrock access, SDK import, Supervisor init and tool registration
+- `test_hallucination_loop.py` - Loop detection edge cases, delegation, the bounded trace and per-user isolation
+- `test_agentcore.py` - Web Search and Code Interpreter tools, memory wiring, the runtime entrypoint and the CDK stack
 
-### 🧪 Hallucination Loop Tests (`tests/test_hallucination_loop.py`)
-Dedicated unit tests for the hallucination-loop detection logic — covers empty traces, threshold boundaries, varied vs identical actions, custom thresholds, and edge cases. Also covers Supervisor-to-sub-agent delegation, loops caught inside a delegation, the bounded trace, and the `invoke()` entry point. Runs offline, with no AWS credentials needed.
+All tests except the live AWS checks run offline, with no credentials needed.
 
 ---
 
@@ -266,18 +271,21 @@ Dedicated unit tests for the hallucination-loop detection logic — covers empty
 ```
 Agentic-Core-Observability/
 ├── .agentcore/
-│   └── config.yaml              # AgentCore runtime, memory, and gateway config
+│   └── config.yaml              # AgentCore runtime, memory, tools and observability settings
 ├── src/
 │   ├── agents/
 │   │   ├── __init__.py          # Module exports
 │   │   ├── supervisor.py        # Strands Supervisor/Orchestrator agent
-│   │   └── tools.py             # Custom @tool definitions
-│   ├── app.py                   # Application entry point
-│   └── requirements.txt         # Python dependencies
+│   │   ├── tools.py             # AgentCore Web Search + Code Interpreter tools
+│   │   └── memory.py            # AgentCore Memory integration
+│   ├── app.py                   # Request handler + local interactive loop
+│   ├── runtime.py               # AgentCore Runtime server
+│   └── requirements.txt         # Runtime dependencies
 ├── cdk/
 │   ├── app.py                   # CDK application entry
-│   ├── agent_stack.py           # Infrastructure stack (Bedrock, IAM, S3, Logs)
-│   └── cdk.json                 # CDK CLI configuration
+│   ├── agent_stack.py           # AgentCore Runtime, Memory, ECR image, IAM
+│   ├── cdk.json                 # CDK CLI configuration
+│   └── requirements.txt         # Infrastructure dependencies
 ├── docs/
 │   ├── ARCHITECTURE.md          # Detailed architecture documentation
 │   ├── agenticworkflow.png      # Architecture diagram shown above
@@ -285,7 +293,10 @@ Agentic-Core-Observability/
 ├── tests/
 │   ├── __init__.py              # Test package init
 │   ├── test_connection.py       # Environment and connection verification
-│   └── test_hallucination_loop.py  # Unit tests for loop detection logic
+│   ├── test_hallucination_loop.py  # Loop detection, delegation and isolation tests
+│   └── test_agentcore.py        # AgentCore tools, memory, runtime and stack tests
+├── Dockerfile                   # ARM64 AgentCore Runtime image
+├── .dockerignore                # Keeps the image to src/ only
 ├── .gitignore                   # Git ignore rules for Python, IDE, CDK, OS files
 ├── pyproject.toml               # Modern Python packaging and tool configuration
 ├── CONTRIBUTING.md              # Contribution guidelines and PR workflow
@@ -297,11 +308,12 @@ Agentic-Core-Observability/
 
 ## 🔐 Security
 
-- S3 buckets enforce `BlockPublicAccess.BLOCK_ALL` with versioning enabled
-- Bedrock Agent roles follow least-privilege IAM policies, and only Bedrock acting for your own account can assume them (`aws:SourceAccount` condition)
-- Code Interpreter runs in a sandboxed environment with execution time limits
-- Browser tool restricts navigation to an explicit domain allowlist
-- No credentials stored in code; all secrets use environment variables or AWS IAM roles
+- The runtime role can only be assumed by AgentCore acting for your own account and Region (`aws:SourceAccount` and `aws:SourceArn` conditions)
+- The role grants only what the agent calls: model invocation, its own memory resource, the Code Interpreter, Web Search, logs and telemetry
+- Code runs in an AgentCore Code Interpreter sandbox, never on the host, and sandboxes are never shared between users
+- Each user session has its own conversation history and memory scope
+- The container runs as a non-root user
+- No credentials stored in code; the runtime uses its IAM role
 
 ---
 
@@ -316,6 +328,9 @@ pytest tests/ -v
 
 # Run only hallucination loop detection tests
 pytest tests/test_hallucination_loop.py -v
+
+# Run only the AgentCore tools, memory, runtime and stack tests
+pytest tests/test_agentcore.py -v
 
 # Run with coverage reporting
 pytest tests/ -v --cov=src --cov-report=term-missing

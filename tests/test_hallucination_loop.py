@@ -14,12 +14,6 @@ from src.agents.supervisor import (
     _check_hallucination_loop,
     _is_low_confidence,
 )
-from src.agents.tools import (
-    analysis_tool,
-    memory_recall_tool,
-    memory_store_tool,
-    research_tool,
-)
 
 
 class TestHallucinationLoopDetection:
@@ -106,53 +100,23 @@ class TestHallucinationLoopDetection:
         assert _is_low_confidence(0.95) is False
 
 
-class TestSupervisorAndTools:
-    """Tests for SupervisorAgent helpers and custom tools."""
+class TestSupervisorBasics:
+    """Tests for SupervisorAgent session handling."""
 
-    def test_recall_preferences_ignores_empty_results_dict(self):
-        """Empty recall results should return an empty string instead of dict repr."""
-        agent = SupervisorAgent()
-        assert agent.session_id == agent._session_id
-        assert agent._recall_preferences("user-123") == ""
-        assert agent._enrich_input("hello", "") == "hello"
-        agent._trace.append({"action": "test"})
+    def test_session_and_trace_reset(self):
+        """Session IDs are stable and reset_trace empties the trace."""
+        agent = SupervisorAgent(user_id="u1", session_id="s1")
+        assert agent.session_id == "s1"
+        assert agent.user_id == "u1"
+        agent._record("test", "x")
         agent.reset_trace()
         assert agent.get_trace() == []
 
-    def test_recall_preferences_formats_non_empty_results(self, monkeypatch):
-        """Populated recall results are formatted into the preference string."""
-        import src.agents.supervisor as sup_mod
-
-        monkeypatch.setattr(
-            sup_mod,
-            "memory_recall_tool",
-            lambda query, namespace: {"results": ["concise", "markdown"]},
-        )
+    def test_specialists_use_agentcore_tools(self):
+        """Researcher gets Web Search + HTTP; Analyst gets the Code Interpreter."""
         agent = SupervisorAgent()
-        prefs = agent._recall_preferences("user-123")
-        assert prefs == "concise, markdown"
-        enriched = agent._enrich_input("analyze this", prefs)
-        assert "[User Preferences from Memory]: concise, markdown" in enriched
-
-    def test_tools_input_normalization_and_validation(self):
-        """Custom tools normalize inputs and handle malformed metadata safely."""
-        res = research_tool(query="photonics", sources=" web , arxiv , ")
-        assert res["sources_consulted"] == ["web", "arxiv"]
-
-        ana_upper = analysis_tool(data="1,2,3", analysis_type=" TREND ")
-        assert ana_upper["analysis_type"] == "trend"
-
-        ana_invalid = analysis_tool(data="1,2,3", analysis_type="invalid_mode")
-        assert ana_invalid["analysis_type"] == "summary"
-
-        store_non_dict = memory_store_tool(content="pref", metadata="[1, 2, 3]")
-        assert store_non_dict["metadata"] == {}
-
-        store_bad_json = memory_store_tool(content="pref", metadata="{not-json")
-        assert store_bad_json["metadata"] == {}
-
-        recall = memory_recall_tool(query="pref", max_results=0)
-        assert recall["max_results"] == 5
+        assert set(agent.researcher.tool_names) == {"web_search", "http_request"}
+        assert set(agent.analyst.tool_names) == {"run_code"}
 
 
 class TestLoopSignaturesAndDelegation:
@@ -241,28 +205,31 @@ class TestLoopSignaturesAndDelegation:
 
 
 class TestAppInvoke:
-    """Tests for the AgentCore Runtime entry point."""
+    """Tests for the request entry point used by AgentCore Runtime."""
 
     def test_invoke_rejects_empty_prompt(self):
         from src.app import invoke
 
         assert "error" in invoke({"prompt": "  "})
 
-    def test_invoke_reuses_supervisor(self, monkeypatch):
+    def test_invoke_isolates_users_and_reuses_sessions(self, monkeypatch):
+        """Each (user, session) gets its own Supervisor; a session's turns reuse it."""
         import src.app as app_mod
 
         app_mod._get_supervisor.cache_clear()
         built = []
 
         class FakeSupervisor:
-            def __init__(self, model_id, region):
-                built.append((model_id, region))
+            def __init__(self, model_id, region, user_id, session_id):
+                built.append((user_id, session_id))
+                self.user_id = user_id
 
-            def run(self, prompt, user_id="default"):
-                return {"response": prompt, "user_id": user_id}
+            def run(self, prompt):
+                return {"response": prompt, "user": self.user_id}
 
         monkeypatch.setattr(app_mod, "SupervisorAgent", FakeSupervisor)
-        assert app_mod.invoke({"prompt": "a", "user_id": "u1"}) == {"response": "a", "user_id": "u1"}
-        app_mod.invoke({"prompt": "b"})
-        assert len(built) == 1
+        assert app_mod.invoke({"prompt": "a", "user_id": "alice"}, session_id="s1")["user"] == "alice"
+        app_mod.invoke({"prompt": "b", "user_id": "alice"}, session_id="s1")
+        assert app_mod.invoke({"prompt": "c", "user_id": "bob"}, session_id="s1")["user"] == "bob"
+        assert built == [("alice", "s1"), ("bob", "s1")]
         app_mod._get_supervisor.cache_clear()

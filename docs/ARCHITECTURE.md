@@ -2,38 +2,42 @@
 
 **Project:** Agentic Core Observability
 **Author:** A Taylor
-**Version:** 1.0.0
+**Version:** 2.0.0
 
 ---
 
 ## High-Level Design
 
-Agentic Core Observability is a hybrid agentic workflow that combines three AWS
-services into a single, observable multi-agent system:
+Agentic Core Observability is a multi-agent system built with the Strands
+Agents SDK and run on Amazon Bedrock AgentCore. AgentCore supplies the
+hosting, memory, tools and observability; the repository supplies the
+orchestration logic and the guard rails around it.
 
 ```
                           +---------------------+
                           |   User / Client     |
                           +----------+----------+
-                                     |
+                                     | InvokeAgentRuntime
                                      v
-                          +----------+----------+
-                          |  Supervisor Agent    |
-                          |  (Strands SDK)       |
-                          +----+----------+-----+
-                               |          |
-                    +----------+    +-----+--------+
-                    |               |              |
-               +----v----+   +-----v-----+  +-----v------+
-               |Researcher|  |  Analyst   |  |  Memory    |
-               |  Agent   |  |   Agent    |  |  (Semantic)|
-               +----+-----+  +-----+-----+  +------------+
-                    |               |
-         +----------+-----+ +------+-------+
-         | Bedrock Agent  | | Code         |
-         | (via Gateway)  | | Interpreter  |
-         +----------------+ +--------------+
+   AgentCore Runtime      +----------+----------+       +-----------------+
+   (one Supervisor per    |  Supervisor Agent    |<----->| AgentCore Memory|
+    user session)         |  (Strands SDK)       |       | facts + prefs   |
+                          +----+----------+-----+       +-----------------+
+             delegate_research |          | delegate_analysis
+                          +----v----+  +--v--------+
+                          |Researcher|  |  Analyst  |
+                          |  Agent   |  |   Agent   |
+                          +----+-----+  +-----+-----+
+                               |              |
+                 +-------------+--+   +-------+--------+
+                 | AgentCore Web  |   | AgentCore Code |
+                 | Search + HTTP  |   | Interpreter    |
+                 +----------------+   +----------------+
 ```
+
+This follows AWS's "code-defined agents on AgentCore" path. It replaces the
+managed Bedrock Agents used by version 1, which AWS put in maintenance mode on
+2026-06-30 in favour of AgentCore.
 
 ## Component Breakdown
 
@@ -51,40 +55,43 @@ appropriate specialist agent.
     fresh history, so earlier tasks are not re-sent as tokens)
   - Execution trace management
   - Hallucination-loop detection and circuit breaking
-  - User preference enrichment via semantic memory
+- **Isolation:** one Supervisor per user session, so conversation history,
+  the code sandbox and memory scope are never shared between users
 
 ### 2. Researcher Agent
 
-Handles information gathering tasks. Uses the AgentCore Browser tool (Nova Act)
-for live web research and can delegate to a managed Bedrock Agent via the
-AgentCore Gateway for deep, document-level synthesis.
+Handles information gathering with live, cited sources.
 
-- **Tools:** research_tool, http_request, Browser (Nova Act)
-- **Gateway:** Connects to `bedrock-research-agent` via A2A protocol
+- **Tools:** `web_search` (AgentCore Web Search), `http_request` (Strands vended tool)
+- Results are trimmed to short snippets to keep token use down; every source
+  keeps its URL for citation
 
 ### 3. Analyst Agent
 
-Handles data interpretation and trend analysis. Leverages the AgentCore Code
-Interpreter for running analytical Python scripts in a sandboxed environment.
+Handles data interpretation and trend analysis by running code instead of
+estimating.
 
-- **Tools:** analysis_tool, Code Interpreter
-- **Capabilities:** Summary, trend, comparison, and sentiment analysis
+- **Tool:** `run_code` (AgentCore Code Interpreter: Python, JavaScript, TypeScript)
+- One sandbox session per user session, started on first use and restarted
+  once automatically if it has expired; variables persist between calls
 
-### 4. AgentCore Memory (Semantic)
+### 4. AgentCore Memory
 
-Provides long-term, user-scoped memory using vector similarity search. The
-Supervisor stores and recalls user preferences (report format, preferred
-sources, analysis depth) so the system improves with each interaction.
+Long-term, user-scoped memory attached to the Supervisor through a Strands
+`MemoryManager`. Relevant memories are injected into context automatically,
+and conversation turns are extracted server-side, so the model never has to
+remember to call a memory tool.
 
-- **Embedding Model:** Amazon Titan Embed Text v2
-- **Retention:** 90 days (configurable)
-- **Namespace Isolation:** Per-application and per-user
+- **Strategies:** semantic facts (`/facts/{actorId}`) and user preferences
+  (`/preferences/{actorId}`)
+- **Event retention:** 90 days
+- **Optional:** without `AGENTCORE_MEMORY_ID` the agent runs without memory
 
-### 5. AgentCore Gateway (A2A)
+### 5. AgentCore Runtime
 
-Exposes managed Bedrock Agents as callable tools. This enables Agent-to-Agent
-orchestration where the Strands-based Supervisor can invoke fully managed
-Bedrock Agents without managing their lifecycle directly.
+Hosts the agents as an ARM64 container (`Dockerfile`). `src/runtime.py`
+serves `POST /invocations` and `GET /ping` with `BedrockAgentCoreApp` and
+scopes each request to its runtime session.
 
 ## Observability and Hallucination Detection
 
@@ -100,37 +107,41 @@ The platform implements multi-layer observability:
    transparent explanation. Delegations are recorded before the sub-agent
    runs, so a looping delegation is blocked before it spends more tokens.
 
-3. **Confidence Scoring:** Tools return a `confidence` field with every result.
-   Responses below the configured threshold (0.85) trigger additional
-   verification or a candid "low confidence" disclaimer.
+3. **Tool status:** Every tool result carries a `status` (`ok` or `error`).
+   Failed AWS calls come back to the model as errors instead of aborting the
+   turn, so the agent can say what it could not verify. A `_is_low_confidence`
+   helper (0.85 floor) is available for scoring sources.
 
-4. **AWS X-Ray Integration:** Distributed tracing across all agent invocations,
-   memory lookups, and Gateway calls for end-to-end visibility.
+4. **OpenTelemetry tracing (ADOT):** The container runs under
+   `opentelemetry-instrument`, so model calls, tool calls and agent steps
+   appear in CloudWatch GenAI Observability. This replaces the AWS X-Ray SDK,
+   which is in maintenance mode.
 
-5. **Structured Logging:** JSON-formatted logs with trace IDs for correlation
-   across CloudWatch Log Insights queries.
+5. **Structured Logging:** AgentCore Runtime writes JSON logs with request and
+   session IDs to `/aws/bedrock-agentcore/runtimes/...`.
 
 ## Deployment
 
 Infrastructure is defined as code using AWS CDK (Python). A single
 `cdk deploy` provisions:
 
-- Bedrock Agents (Research + Analyst) with `live` aliases and IAM roles
-- Stack outputs with each agent and alias ID for `.agentcore/config.yaml`
-- S3 bucket for artifacts and knowledge base documents
-- CloudWatch Log Group for centralized observability
-- Resource tags for AgentCore Runtime discovery
+- The container image, built for ARM64 and pushed to Amazon ECR
+- An AgentCore Runtime running that image
+- An AgentCore Memory resource with the facts and preferences strategies
+- A least-privilege execution role for the runtime
+- Stack outputs: `AgentRuntimeArn`, `AgentRuntimeId`, `MemoryId`
 
-The Strands-based agents are deployed via AgentCore Runtime using the
-`.agentcore/config.yaml` configuration file. The runtime calls
-`src.app:invoke`, a single-request handler that reuses one Supervisor
-across invocations.
+Code Interpreter and Web Search are AWS-managed AgentCore tools, so they need
+IAM permissions but no resources. CloudWatch Transaction Search must be
+enabled once per account and Region for traces to appear.
 
 ## Security
 
-- All S3 buckets enforce `BlockPublicAccess.BLOCK_ALL`
-- Bedrock Agent roles follow least-privilege IAM policies, and their trust
-  policy only lets Bedrock assume them on behalf of your own account
-- Code Interpreter runs in a sandboxed environment
-- Browser tool restricts navigation to an allowlist of domains
-- No credentials are stored in code; all secrets use environment variables
+- The runtime role can only be assumed by AgentCore acting for your own
+  account and Region (`aws:SourceAccount` and `aws:SourceArn` conditions)
+- The role grants only the calls the agent makes: model invocation, its own
+  memory resource, the Code Interpreter, Web Search, logs and telemetry
+- Code runs in an AgentCore Code Interpreter sandbox, never on the host, and
+  sandboxes are not shared between users
+- The container runs as a non-root user
+- No credentials are stored in code; the runtime uses its IAM role

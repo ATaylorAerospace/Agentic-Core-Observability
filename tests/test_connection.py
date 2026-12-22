@@ -82,7 +82,7 @@ def check_strands_import() -> bool:
         return True
     except ImportError as exc:
         print(f"  FAIL - {exc}")
-        print("  Hint: pip install strands-agents strands-agents-tools")
+        print("  Hint: pip install -r src/requirements.txt")
         return False
 
 
@@ -101,29 +101,22 @@ def check_supervisor_init() -> bool:
 
 
 def check_tool_registration() -> bool:
-    """Verify that custom tools are callable."""
-    print("[5/5] Testing tool registration...")
+    """Verify each agent has its AgentCore-backed tools registered."""
+    print("[5/5] Checking tool registration...")
     try:
-        from src.agents.tools import (
-            analysis_tool,
-            memory_recall_tool,
-            memory_store_tool,
-            research_tool,
-        )
+        from src.agents.supervisor import SupervisorAgent
 
-        r = research_tool(query="test query", sources="web")
-        assert "findings" in r, "research_tool missing 'findings' key"
+        agent = SupervisorAgent()
+        expected = {
+            "Supervisor": (agent.supervisor, {"delegate_research", "delegate_analysis"}),
+            "Researcher": (agent.researcher, {"web_search", "http_request"}),
+            "Analyst": (agent.analyst, {"run_code"}),
+        }
+        for name, (sub_agent, tools) in expected.items():
+            missing = tools - set(sub_agent.tool_names)
+            assert not missing, f"{name} is missing tools: {sorted(missing)}"
 
-        a = analysis_tool(data="sample data", analysis_type="summary")
-        assert "analysis" in a, "analysis_tool missing 'analysis' key"
-
-        s = memory_store_tool(content="test content")
-        assert s.get("stored") is True, "memory_store_tool did not confirm storage"
-
-        m = memory_recall_tool(query="test recall")
-        assert "results" in m, "memory_recall_tool missing 'results' key"
-
-        print("  OK  - All 4 tools responded correctly")
+        print("  OK  - Supervisor, Researcher and Analyst tools registered")
         return True
     except (ImportError, AssertionError, RuntimeError, ValueError, TypeError) as exc:
         print(f"  FAIL - {exc}")

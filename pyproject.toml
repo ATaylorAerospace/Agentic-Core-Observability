@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agentic-core-observability"
-version = "1.0.0"
-description = "Hybrid agentic workflow with observability, hallucination detection, and semantic memory"
+version = "2.0.0"
+description = "Strands multi-agent workflow on Amazon Bedrock AgentCore with observability, hallucination detection, and memory"
 readme = "README.md"
 license = {text = "MIT"}
 requires-python = ">=3.12"
@@ -14,18 +14,15 @@ authors = [
 ]
 
 dependencies = [
-    "strands-agents>=1.0.0",
-    "strands-agents-tools>=0.1.0",
+    "strands-agents[otel]>=1.56.0",
+    "bedrock-agentcore[strands-agents]>=1.21.0",
     "boto3>=1.35.0",
-    "botocore>=1.35.0",
-    "aws-xray-sdk>=2.14.0",
-    "pydantic>=2.0.0",
-    "python-dotenv>=1.0.0",
+    "aws-opentelemetry-distro>=0.22.0",
 ]
 
 [project.optional-dependencies]
 cdk = [
-    "aws-cdk-lib>=2.170.0",
+    "aws-cdk-lib>=2.279.0",
     "constructs>=10.0.0",
 ]
 dev = [

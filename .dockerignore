@@ -1,0 +1,4 @@
+# Only src/ and its requirements belong in the runtime image.
+*
+!src/
+src/**/__pycache__/

@@ -20,18 +20,10 @@ from typing import Any
 
 from strands import Agent, tool
 from strands.models.bedrock import BedrockModel
+from strands.vended_tools import http_request
 
-try:  # strands-agents now ships http_request itself ...
-    from strands.vended_tools import http_request
-except ImportError:  # ... older releases only had it in strands-agents-tools (< 0.9)
-    from strands_tools import http_request
-
-from src.agents.tools import (
-    analysis_tool,
-    memory_recall_tool,
-    memory_store_tool,
-    research_tool,
-)
+from src.agents.memory import build_memory_manager
+from src.agents.tools import CodeSandbox, aws_region, make_run_code_tool, web_search
 
 logger = logging.getLogger(__name__)
 
@@ -39,8 +31,7 @@ logger = logging.getLogger(__name__)
 # Defaults (overridable through the environment)
 # ---------------------------------------------------------------------------
 DEFAULT_MODEL_ID = os.environ.get("BEDROCK_MODEL_ID", "us.anthropic.claude-sonnet-5-6")
-DEFAULT_REGION = os.environ.get("AWS_REGION", "us-east-1")
-MEMORY_NAMESPACE = "agentic-observability"
+DEFAULT_REGION = aws_region()
 
 # ---------------------------------------------------------------------------
 # Hallucination-loop guard
@@ -102,18 +93,20 @@ def _utc_now() -> str:
 # Researcher Agent
 # ---------------------------------------------------------------------------
 def build_researcher_agent(model: BedrockModel) -> Agent:
-    """Construct a Researcher agent with web browsing and retrieval tools."""
+    """Construct a Researcher agent backed by AgentCore Web Search."""
 
     system_prompt = (
         "You are a Senior Research Specialist. Your role is to gather, validate, "
-        "and summarize information from authoritative sources. Always cite your "
-        "sources and flag any uncertainty. Never fabricate references."
+        "and summarize information from authoritative sources. Use web_search to "
+        "find current sources and http_request to call APIs or read a specific URL. "
+        "Cite the URL of every source you rely on and flag any uncertainty. "
+        "Never fabricate references."
     )
 
     return Agent(
         model=model,
         system_prompt=system_prompt,
-        tools=[research_tool, http_request],
+        tools=[web_search, http_request],
         callback_handler=None,
     )
 
@@ -121,20 +114,20 @@ def build_researcher_agent(model: BedrockModel) -> Agent:
 # ---------------------------------------------------------------------------
 # Analyst Agent
 # ---------------------------------------------------------------------------
-def build_analyst_agent(model: BedrockModel) -> Agent:
-    """Construct an Analyst agent for data processing and trend analysis."""
+def build_analyst_agent(model: BedrockModel, run_code: Any) -> Agent:
+    """Construct an Analyst agent backed by an AgentCore Code Interpreter sandbox."""
 
     system_prompt = (
         "You are a Senior Data Analyst. Your role is to interpret datasets, "
-        "identify trends, and produce concise analytical summaries. Always "
-        "ground your conclusions in the data provided. Flag low-confidence "
-        "findings explicitly."
+        "identify trends, and produce concise analytical summaries. Use run_code "
+        "for every calculation or statistic instead of estimating, and base your "
+        "conclusions on its output. Flag low-confidence findings explicitly."
     )
 
     return Agent(
         model=model,
         system_prompt=system_prompt,
-        tools=[analysis_tool],
+        tools=[run_code],
         callback_handler=None,
     )
 
@@ -149,23 +142,31 @@ class SupervisorAgent:
     and delegates to the appropriate specialist agent through the
     ``delegate_research`` / ``delegate_analysis`` tools. It maintains an
     execution trace used for hallucination-loop detection and observability.
+
+    One instance serves one user session: its conversation history, code
+    sandbox and memory scope are never shared with another user.
     """
 
     def __init__(
         self,
         model_id: str = DEFAULT_MODEL_ID,
         region: str = DEFAULT_REGION,
+        user_id: str = "default",
+        session_id: str | None = None,
     ) -> None:
+        self.user_id = user_id
+        self._session_id: str = session_id or str(uuid.uuid4())
+        self._trace: deque[dict] = deque(maxlen=MAX_TRACE_ENTRIES)
+        self._loop_tripped = False
+
         self.model = BedrockModel(
             model_id=model_id,
             region_name=region,
         )
+        self.sandbox = CodeSandbox(region=region)
         self.researcher = build_researcher_agent(self.model)
-        self.analyst = build_analyst_agent(self.model)
-
-        self._trace: deque[dict] = deque(maxlen=MAX_TRACE_ENTRIES)
-        self._session_id: str = str(uuid.uuid4())
-        self._loop_tripped = False
+        self.analyst = build_analyst_agent(self.model, make_run_code_tool(self.sandbox))
+        memory_manager = build_memory_manager(user_id, self._session_id, region)
 
         # Delegation tools let the Supervisor model actually hand work to the
         # specialist agents (previously the sub-agents were never reachable).
@@ -193,16 +194,18 @@ class SupervisorAgent:
             """
             return self.delegate_analysis(query)
 
+        agent_kwargs: dict[str, Any] = {}
+        if memory_manager is not None:
+            # AgentCore Memory: recall is injected automatically and turns are
+            # extracted server-side into facts and preferences.
+            agent_kwargs["memory_manager"] = memory_manager
+
         self.supervisor = Agent(
             model=self.model,
             system_prompt=self._supervisor_prompt(),
-            tools=[
-                delegate_research,
-                delegate_analysis,
-                memory_store_tool,
-                memory_recall_tool,
-            ],
+            tools=[delegate_research, delegate_analysis],
             callback_handler=None,
+            **agent_kwargs,
         )
 
     # ----- public API -----
@@ -217,7 +220,11 @@ class SupervisorAgent:
         self._trace.clear()
         self._loop_tripped = False
 
-    def run(self, user_input: str, user_id: str = "default") -> dict[str, Any]:
+    def close(self) -> None:
+        """Release the Code Interpreter session (it also times out on its own)."""
+        self.sandbox.close()
+
+    def run(self, user_input: str) -> dict[str, Any]:
         """Process a user request through the orchestration pipeline.
 
         Returns a dict with keys: response, trace, session_id, loop_detected.
@@ -225,14 +232,11 @@ class SupervisorAgent:
         logger.info("Session %s | Processing: %s", self._session_id, user_input[:120])
         self._loop_tripped = False
 
-        # Recall user preferences from semantic memory
-        preferences = self._recall_preferences(user_id)
+        # Route through the supervisor agent (may call the delegation tools).
+        # Relevant AgentCore memories are injected by the memory manager.
+        result = self.supervisor(user_input)
 
-        # Route through the supervisor agent (may call the delegation tools)
-        enriched_input = self._enrich_input(user_input, preferences)
-        result = self.supervisor(enriched_input)
-
-        self._record("supervisor_response", user_input, user_id=user_id)
+        self._record("supervisor_response", user_input, user_id=self.user_id)
 
         loop_detected = self._loop_tripped or _check_hallucination_loop(self._trace)
         if loop_detected:
@@ -286,36 +290,6 @@ class SupervisorAgent:
         agent.messages.clear()
         return str(agent(query))
 
-    def _recall_preferences(self, user_id: str) -> str:
-        """Retrieve stored user preferences from AgentCore semantic memory."""
-        try:
-            recall_result = memory_recall_tool(
-                query=f"report preferences for user {user_id}",
-                namespace=MEMORY_NAMESPACE,
-            )
-            if isinstance(recall_result, dict):
-                results = recall_result.get("results")
-                if not results:
-                    return ""
-                return ", ".join(str(item) for item in results)
-            return str(recall_result) if recall_result else ""
-        except Exception:
-            logger.debug(
-                "Could not recall preferences for user %s",
-                user_id,
-                exc_info=True,
-            )
-            return ""
-
-    @staticmethod
-    def _enrich_input(user_input: str, preferences: str) -> str:
-        if not preferences:
-            return user_input
-        return (
-            f"{user_input}\n\n"
-            f"[User Preferences from Memory]: {preferences}"
-        )
-
     @staticmethod
     def _supervisor_prompt() -> str:
         return (
@@ -325,7 +299,7 @@ class SupervisorAgent:
             "2. Hand RESEARCH tasks to the Researcher agent with the delegate_research tool.\n"
             "3. Hand ANALYSIS tasks to the Analyst agent with the delegate_analysis tool.\n"
             "4. Handle GENERAL tasks directly.\n"
-            "5. Store useful user preferences to semantic memory for future recall.\n"
+            "5. Apply any remembered user facts or preferences that appear in your context.\n"
             "6. Always ground responses in retrieved data. If uncertain, say so.\n\n"
             "Never fabricate data. If a source cannot be verified, state that clearly. "
             "If a tool reports LOOP DETECTED, stop delegating and answer with what you have."

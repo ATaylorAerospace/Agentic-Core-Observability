@@ -33,10 +33,11 @@
   <!-- Runtime container -->
   <rect x="36" y="212" width="952" height="488" rx="14" fill="#f9fafb" stroke="#9ca3af" stroke-width="2" stroke-dasharray="9 7"/>
   <text x="58" y="240" class="cap">AGENTCORE RUNTIME</text>
+  <text x="966" y="240" text-anchor="end" class="cap">ONE SUPERVISOR PER USER SESSION</text>
 
   <line x1="512" y1="164" x2="512" y2="262" class="ln" marker-end="url(#a)"/>
-  <rect x="440" y="186" width="144" height="22" rx="4" fill="#fff"/>
-  <text x="512" y="202" text-anchor="middle" class="lbl">src.app:invoke</text>
+  <rect x="428" y="186" width="168" height="22" rx="4" fill="#fff"/>
+  <text x="512" y="202" text-anchor="middle" class="lbl">InvokeAgentRuntime</text>
 
   <!-- Row 1 -->
   <rect x="64" y="266" width="196" height="88" rx="10" fill="#f6a04d" stroke="#111827" stroke-width="1.2"/>
@@ -54,9 +55,9 @@
   <line x1="766" y1="322" x2="714" y2="322" class="ln" marker-end="url(#a)"/>
 
   <rect x="768" y="266" width="196" height="88" rx="10" fill="#4f5ae8" stroke="#111827" stroke-width="1.2"/>
-  <text x="866" y="300" text-anchor="middle" class="h">Semantic Memory</text>
-  <text x="866" y="322" text-anchor="middle" class="s">store / recall</text>
-  <text x="866" y="339" text-anchor="middle" class="s">user preferences</text>
+  <text x="866" y="300" text-anchor="middle" class="h">AgentCore Memory</text>
+  <text x="866" y="322" text-anchor="middle" class="s">facts + preferences</text>
+  <text x="866" y="339" text-anchor="middle" class="s">auto recall · extraction</text>
 
   <!-- Delegation arrows -->
   <path d="M452,356 V392 H290 V444" class="ln" marker-end="url(#a)"/>
@@ -69,12 +70,12 @@
   <!-- Row 2 -->
   <rect x="130" y="446" width="320" height="86" rx="10" fill="#4cb85f" stroke="#111827" stroke-width="1.2"/>
   <text x="290" y="481" text-anchor="middle" class="h">Researcher Agent</text>
-  <text x="290" y="506" text-anchor="middle" class="s" style="fill:#f0fdf4">research_tool · http_request</text>
+  <text x="290" y="506" text-anchor="middle" class="s" style="fill:#f0fdf4">web_search · http_request</text>
   <text x="290" y="522" text-anchor="middle" class="s" style="fill:#f0fdf4">fresh history per task</text>
 
   <rect x="574" y="446" width="320" height="86" rx="10" fill="#ef8f34" stroke="#111827" stroke-width="1.2"/>
   <text x="734" y="481" text-anchor="middle" class="h">Analyst Agent</text>
-  <text x="734" y="506" text-anchor="middle" class="s" style="fill:#fff7ed">analysis_tool</text>
+  <text x="734" y="506" text-anchor="middle" class="s" style="fill:#fff7ed">run_code</text>
   <text x="734" y="522" text-anchor="middle" class="s" style="fill:#fff7ed">fresh history per task</text>
 
   <!-- Row 3 -->
@@ -84,18 +85,18 @@
   <path d="M794,532 V598" class="ln" marker-end="url(#a)"/>
 
   <rect x="140" y="600" width="170" height="64" rx="9" fill="#fff" stroke="#111827" stroke-width="1.2"/>
-  <text x="225" y="627" text-anchor="middle" class="hd" style="font-size:15px">Browser</text>
-  <text x="225" y="648" text-anchor="middle" class="sd">Nova Act · allowlist</text>
+  <text x="225" y="627" text-anchor="middle" class="hd" style="font-size:15px">Web Search</text>
+  <text x="225" y="648" text-anchor="middle" class="sd">AgentCore · cited URLs</text>
   <rect x="322" y="600" width="170" height="64" rx="9" fill="#fff" stroke="#111827" stroke-width="1.2"/>
-  <text x="407" y="627" text-anchor="middle" class="hd" style="font-size:15px">Bedrock Agent</text>
-  <text x="407" y="648" text-anchor="middle" class="sd">research · A2A Gateway</text>
+  <text x="407" y="627" text-anchor="middle" class="hd" style="font-size:15px">HTTP APIs</text>
+  <text x="407" y="648" text-anchor="middle" class="sd">Strands vended tool</text>
 
   <rect x="566" y="600" width="170" height="64" rx="9" fill="#fff" stroke="#111827" stroke-width="1.2"/>
   <text x="651" y="627" text-anchor="middle" class="hd" style="font-size:15px">Code Interpreter</text>
-  <text x="651" y="648" text-anchor="middle" class="sd">sandboxed Python</text>
+  <text x="651" y="648" text-anchor="middle" class="sd">AgentCore sandbox</text>
   <rect x="748" y="600" width="170" height="64" rx="9" fill="#fff" stroke="#111827" stroke-width="1.2"/>
-  <text x="833" y="627" text-anchor="middle" class="hd" style="font-size:15px">Bedrock Agent</text>
-  <text x="833" y="648" text-anchor="middle" class="sd">analyst · A2A Gateway</text>
+  <text x="833" y="627" text-anchor="middle" class="hd" style="font-size:15px">Sandbox Session</text>
+  <text x="833" y="648" text-anchor="middle" class="sd">per user · auto-restart</text>
 
   <!-- Observability band -->
   <rect x="36" y="726" width="952" height="132" rx="14" fill="#eef2ff" stroke="#c7d2fe" stroke-width="1.5"/>
@@ -105,20 +106,20 @@
     <text x="166" y="798" text-anchor="middle" class="hd" style="font-size:15px">Execution Trace</text>
     <text x="166" y="819" text-anchor="middle" class="sd">bounded · UTC timestamps</text>
     <rect x="290" y="770" width="217" height="68" rx="9" fill="#fff" stroke="#c7d2fe"/>
-    <text x="398" y="798" text-anchor="middle" class="hd" style="font-size:15px">Confidence Scoring</text>
-    <text x="398" y="819" text-anchor="middle" class="sd">0.85 floor on tool results</text>
+    <text x="398" y="798" text-anchor="middle" class="hd" style="font-size:15px">OpenTelemetry</text>
+    <text x="398" y="819" text-anchor="middle" class="sd">ADOT auto-instrumentation</text>
     <rect x="522" y="770" width="217" height="68" rx="9" fill="#fff" stroke="#c7d2fe"/>
-    <text x="630" y="798" text-anchor="middle" class="hd" style="font-size:15px">AWS X-Ray</text>
-    <text x="630" y="819" text-anchor="middle" class="sd">distributed tracing · 1.0 sample</text>
+    <text x="630" y="798" text-anchor="middle" class="hd" style="font-size:15px">GenAI Observability</text>
+    <text x="630" y="819" text-anchor="middle" class="sd">CloudWatch spans · tokens</text>
     <rect x="754" y="770" width="212" height="68" rx="9" fill="#fff" stroke="#c7d2fe"/>
-    <text x="860" y="798" text-anchor="middle" class="hd" style="font-size:15px">CloudWatch Logs</text>
-    <text x="860" y="819" text-anchor="middle" class="sd">LOG_LEVEL-driven logging</text>
+    <text x="860" y="798" text-anchor="middle" class="hd" style="font-size:15px">Structured Logs</text>
+    <text x="860" y="819" text-anchor="middle" class="sd">JSON · request + session IDs</text>
   </g>
 
   <!-- Infrastructure band -->
   <rect x="36" y="880" width="952" height="96" rx="14" fill="#fff7ed" stroke="#fed7aa" stroke-width="1.5"/>
   <text x="58" y="908" class="cap" style="fill:#c2410c">INFRASTRUCTURE · AWS CDK</text>
-  <text x="512" y="946" text-anchor="middle" style="font-size:16px;font-weight:600">Amazon Bedrock (Claude Sonnet 5.6)  ·  Agents + aliases  ·  S3 artifacts  ·  IAM (source-account scoped)</text>
+  <text x="512" y="946" text-anchor="middle" style="font-size:16px;font-weight:600">ECR image (ARM64)  ·  AgentCore Runtime  ·  AgentCore Memory  ·  Claude Sonnet 5.6  ·  scoped IAM role</text>
 
   <text x="988" y="1008" text-anchor="end" class="sd" style="font-size:11px;fill:#9ca3af">© 2026 A Taylor</text>
 </svg>

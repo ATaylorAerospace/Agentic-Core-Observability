@@ -4,8 +4,8 @@
 #
 # Main entry point for the Agentic Core Observability platform.
 # - cli() / main(): interactive loop for local development.
-# - invoke():       single-request handler that AgentCore Runtime calls, as
-#                   configured in .agentcore/config.yaml.
+# - invoke():       single-request handler; src/runtime.py serves it on
+#                   Amazon Bedrock AgentCore Runtime.
 
 from __future__ import annotations
 
@@ -30,27 +30,38 @@ def _configure_logging() -> None:
     )
 
 
-@lru_cache(maxsize=8)
-def _get_supervisor(model_id: str, region: str) -> SupervisorAgent:
-    """Build a Supervisor once per (model, region) and reuse it across invocations."""
-    return SupervisorAgent(model_id=model_id, region=region)
+MAX_CACHED_SESSIONS = 128
 
 
-def invoke(payload: dict[str, Any]) -> dict[str, Any]:
-    """Handle one request from AgentCore Runtime.
+@lru_cache(maxsize=MAX_CACHED_SESSIONS)
+def _get_supervisor(user_id: str, session_id: str) -> SupervisorAgent:
+    """One Supervisor per (user, session), reused across that session's turns.
 
-    Expects ``{"prompt": "...", "user_id": "..."}``; ``model_id`` and ``region``
-    are optional overrides. Returns the Supervisor's result dict.
+    Keeping them separate means one user's conversation history and code
+    sandbox are never visible to another user.
+    """
+    return SupervisorAgent(
+        model_id=DEFAULT_MODEL_ID,
+        region=DEFAULT_REGION,
+        user_id=user_id,
+        session_id=session_id,
+    )
+
+
+def invoke(payload: dict[str, Any], session_id: str | None = None) -> dict[str, Any]:
+    """Handle one request.
+
+    Expects ``{"prompt": "...", "user_id": "..."}``. AgentCore Runtime passes
+    its runtime session ID as ``session_id``; local callers can put
+    ``"session_id"`` in the payload instead. Returns the Supervisor's result.
     """
     prompt = str(payload.get("prompt", "")).strip()
     if not prompt:
         return {"error": "Payload must include a non-empty 'prompt'."}
 
-    supervisor = _get_supervisor(
-        payload.get("model_id", DEFAULT_MODEL_ID),
-        payload.get("region", DEFAULT_REGION),
-    )
-    return supervisor.run(prompt, user_id=str(payload.get("user_id", "default")))
+    user_id = str(payload.get("user_id") or "default")
+    session = str(session_id or payload.get("session_id") or f"{user_id}-session")
+    return _get_supervisor(user_id, session).run(prompt)
 
 
 def main(
@@ -63,7 +74,7 @@ def main(
     logger.info("Initializing Agentic Core Observability...")
     logger.info("Model: %s | Region: %s", model_id, region)
 
-    supervisor = SupervisorAgent(model_id=model_id, region=region)
+    supervisor = SupervisorAgent(model_id=model_id, region=region, user_id=user_id)
     logger.info("Supervisor agent ready. Session: %s", supervisor.session_id)
 
     print("\n=== Agentic Core Observability ===")
@@ -89,7 +100,7 @@ def main(
             continue
 
         try:
-            result = supervisor.run(user_input, user_id=user_id)
+            result = supervisor.run(user_input)
         except Exception as exc:  # keep the session alive on throttling/network errors
             logger.exception("Request failed")
             print(f"\n[ERROR] {exc}\n")
@@ -99,6 +110,8 @@ def main(
             print(f"\n[LOOP DETECTED] {result['response']}\n")
         else:
             print(f"\nAgent > {result['response']}\n")
+
+    supervisor.close()
 
 
 def cli() -> None:
